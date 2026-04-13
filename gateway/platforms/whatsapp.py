@@ -146,6 +146,15 @@ class WhatsAppAdapter(BasePlatformAdapter):
         self._bridge_log: Optional[Path] = None
         self._poll_task: Optional[asyncio.Task] = None
         self._http_session: Optional["aiohttp.ClientSession"] = None
+        self._session_lock_identity: Optional[str] = None
+        self._bridge_shutdown_expected = False
+
+    def _release_session_lock(self) -> None:
+        """Release the scoped WhatsApp session lock if held."""
+        try:
+            self._release_platform_lock()
+        finally:
+            self._session_lock_identity = None
 
     def _whatsapp_require_mention(self) -> bool:
         configured = self.config.extra.get("require_mention")
@@ -292,6 +301,7 @@ class WhatsAppAdapter(BasePlatformAdapter):
         try:
             if not self._acquire_platform_lock('whatsapp-session', str(self._session_path), 'WhatsApp session'):
                 return False
+            self._session_lock_identity = str(self._session_path)
         except Exception as e:
             logger.warning("[%s] Could not acquire session lock (non-fatal): %s", self.name, e)
 
@@ -309,10 +319,12 @@ class WhatsAppAdapter(BasePlatformAdapter):
                 )
                 if install_result.returncode != 0:
                     print(f"[{self.name}] npm install failed: {install_result.stderr}")
+                    self._release_session_lock()
                     return False
                 print(f"[{self.name}] Dependencies installed")
             except Exception as e:
                 print(f"[{self.name}] Failed to install dependencies: {e}")
+                self._release_session_lock()
                 return False
         
         try:
@@ -388,6 +400,7 @@ class WhatsAppAdapter(BasePlatformAdapter):
                     print(f"[{self.name}] Bridge process died (exit code {self._bridge_process.returncode})")
                     print(f"[{self.name}] Check log: {self._bridge_log}")
                     self._close_bridge_log()
+                    self._release_session_lock()
                     return False
                 try:
                     async with aiohttp.ClientSession() as session:
@@ -408,6 +421,7 @@ class WhatsAppAdapter(BasePlatformAdapter):
                 print(f"[{self.name}] Bridge HTTP server did not start in 15s")
                 print(f"[{self.name}] Check log: {self._bridge_log}")
                 self._close_bridge_log()
+                self._release_session_lock()
                 return False
             
             # Phase 2: HTTP is up but WhatsApp may still be connecting.
@@ -420,6 +434,7 @@ class WhatsAppAdapter(BasePlatformAdapter):
                         print(f"[{self.name}] Bridge process died during connection")
                         print(f"[{self.name}] Check log: {self._bridge_log}")
                         self._close_bridge_log()
+                        self._release_session_lock()
                         return False
                     try:
                         async with aiohttp.ClientSession() as session:
@@ -445,6 +460,7 @@ class WhatsAppAdapter(BasePlatformAdapter):
             self._http_session = aiohttp.ClientSession()
 
             # Start message polling task
+            self._bridge_shutdown_expected = False
             self._poll_task = asyncio.create_task(self._poll_messages())
             
             self._mark_connected()
@@ -452,7 +468,7 @@ class WhatsAppAdapter(BasePlatformAdapter):
             return True
             
         except Exception as e:
-            self._release_platform_lock()
+            self._release_session_lock()
             logger.error("[%s] Failed to start bridge: %s", self.name, e, exc_info=True)
             self._close_bridge_log()
             return False
@@ -475,6 +491,10 @@ class WhatsAppAdapter(BasePlatformAdapter):
         if returncode is None:
             return None
 
+        if self._bridge_shutdown_expected and returncode in (-15, 143, -9, 137):
+            self._close_bridge_log()
+            return None
+
         message = f"WhatsApp bridge process exited unexpectedly (code {returncode})."
         if not self.has_fatal_error:
             logger.error("[%s] %s", self.name, message)
@@ -485,6 +505,8 @@ class WhatsAppAdapter(BasePlatformAdapter):
 
     async def disconnect(self) -> None:
         """Stop the WhatsApp bridge and clean up any orphaned processes."""
+        self._running = False
+        self._bridge_shutdown_expected = True
         if self._bridge_process:
             try:
                 # Kill the entire process group so child node processes die too
@@ -525,11 +547,14 @@ class WhatsAppAdapter(BasePlatformAdapter):
             await self._http_session.close()
         self._http_session = None
 
-        self._release_platform_lock()
+        if self._session_lock_identity:
+            self._release_session_lock()
 
         self._mark_disconnected()
         self._bridge_process = None
         self._close_bridge_log()
+        self._session_lock_identity = None
+        self._bridge_shutdown_expected = False
         print(f"[{self.name}] Disconnected")
     
     def format_message(self, content: str) -> str:

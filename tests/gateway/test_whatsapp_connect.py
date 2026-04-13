@@ -64,6 +64,8 @@ def _make_adapter():
     adapter._auto_tts_disabled_chats = set()
     adapter._message_queue = asyncio.Queue()
     adapter._http_session = None
+    adapter._session_lock_identity = None
+    adapter._bridge_shutdown_expected = False
     return adapter
 
 
@@ -92,6 +94,7 @@ def _connect_patches(mock_proc, mock_fh, mock_client_cls=None):
         patch("gateway.platforms.whatsapp.check_whatsapp_requirements", return_value=True),
         patch.object(Path, "exists", return_value=True),
         patch.object(Path, "mkdir", return_value=None),
+        patch("gateway.status.acquire_scoped_lock", return_value=(True, {})),
         patch("subprocess.run", return_value=MagicMock(returncode=0)),
         patch("subprocess.Popen", return_value=mock_proc),
         patch("builtins.open", return_value=mock_fh),
@@ -173,7 +176,7 @@ class TestDataInitialized:
         patches = _connect_patches(mock_proc, mock_fh, mock_client_cls)
 
         with patches[0], patches[1], patches[2], patches[3], patches[4], \
-             patches[5], patches[6], patches[7], patches[8], \
+             patches[5], patches[6], patches[7], patches[8], patches[9], \
              patch.object(type(adapter), "_poll_messages", return_value=MagicMock()):
             # Must NOT raise NameError
             result = await adapter.connect()
@@ -203,7 +206,7 @@ class TestFileHandleClosedOnError:
         patches = _connect_patches(mock_proc, mock_fh)
 
         with patches[0], patches[1], patches[2], patches[3], patches[4], \
-             patches[5], patches[6], patches[7]:
+             patches[5], patches[6], patches[7], patches[8]:
             result = await adapter.connect()
 
         assert result is False
@@ -237,6 +240,36 @@ class TestBridgeRuntimeFailure:
         fatal_handler.assert_awaited_once()
         mock_fh.close.assert_called_once()
         assert adapter._bridge_log_fh is None
+
+    @pytest.mark.asyncio
+    async def test_expected_sigkill_exit_is_ignored_after_disconnect(self):
+        adapter = _make_adapter()
+        adapter._bridge_shutdown_expected = True
+        mock_fh = MagicMock()
+        adapter._bridge_log_fh = mock_fh
+        adapter._bridge_process = MagicMock()
+        adapter._bridge_process.poll.return_value = 137
+
+        result = await adapter._check_managed_bridge_exit()
+
+        assert result is None
+        assert adapter.fatal_error_code is None
+        mock_fh.close.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_expected_negative_sigkill_exit_is_ignored_after_disconnect(self):
+        adapter = _make_adapter()
+        adapter._bridge_shutdown_expected = True
+        mock_fh = MagicMock()
+        adapter._bridge_log_fh = mock_fh
+        adapter._bridge_process = MagicMock()
+        adapter._bridge_process.poll.return_value = -9
+
+        result = await adapter._check_managed_bridge_exit()
+
+        assert result is None
+        assert adapter.fatal_error_code is None
+        mock_fh.close.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_poll_messages_marks_retryable_fatal_when_managed_bridge_exits(self):
@@ -273,7 +306,7 @@ class TestBridgeRuntimeFailure:
         patches = _connect_patches(mock_proc, mock_fh, mock_client_cls)
 
         with patches[0], patches[1], patches[2], patches[3], patches[4], \
-             patches[5], patches[6], patches[7], patches[8]:
+             patches[5], patches[6], patches[7], patches[8], patches[9]:
             result = await adapter.connect()
 
         assert result is False
@@ -304,7 +337,7 @@ class TestBridgeRuntimeFailure:
         patches = _connect_patches(mock_proc, mock_fh, mock_client_cls)
 
         with patches[0], patches[1], patches[2], patches[3], patches[4], \
-             patches[5], patches[6], patches[7], patches[8]:
+             patches[5], patches[6], patches[7], patches[8], patches[9]:
             result = await adapter.connect()
 
         assert result is False
@@ -321,6 +354,8 @@ class TestBridgeRuntimeFailure:
         with patch("gateway.platforms.whatsapp.check_whatsapp_requirements", return_value=True), \
              patch.object(Path, "exists", return_value=True), \
              patch.object(Path, "mkdir", return_value=None), \
+             patch("gateway.status.acquire_scoped_lock", return_value=(True, {})), \
+             patch("gateway.status.release_scoped_lock"), \
              patch("subprocess.run", return_value=MagicMock(returncode=0)), \
              patch("subprocess.Popen", side_effect=OSError("spawn failed")), \
              patch("builtins.open", return_value=mock_fh):
@@ -329,6 +364,55 @@ class TestBridgeRuntimeFailure:
         assert result is False
         mock_fh.close.assert_called_once()
         assert adapter._bridge_log_fh is None
+
+
+class TestSessionLockReleasedOnConnectFailure:
+    """connect() must release the WhatsApp session lock on failed startup."""
+
+    @pytest.mark.asyncio
+    async def test_releases_lock_when_npm_install_fails(self, tmp_path):
+        adapter = _make_adapter()
+        adapter._session_lock_identity = None
+
+        bridge_dir = tmp_path / "bridge"
+        bridge_dir.mkdir()
+        (bridge_dir / "bridge.js").write_text("// test bridge\n")
+        adapter._bridge_script = str(bridge_dir / "bridge.js")
+
+        mock_release = MagicMock()
+        install_result = MagicMock(returncode=1, stderr="npm failed")
+
+        with patch("gateway.platforms.whatsapp.check_whatsapp_requirements", return_value=True), \
+             patch("gateway.status.acquire_scoped_lock", return_value=(True, {})), \
+             patch("gateway.status.release_scoped_lock", mock_release), \
+             patch("subprocess.run", return_value=install_result):
+            result = await adapter.connect()
+
+        assert result is False
+        mock_release.assert_called_once_with("whatsapp-session", str(adapter._session_path))
+        assert adapter._session_lock_identity is None
+
+    @pytest.mark.asyncio
+    async def test_releases_lock_when_bridge_dies_during_startup(self):
+        adapter = _make_adapter()
+        adapter._session_lock_identity = None
+
+        mock_proc = MagicMock()
+        mock_proc.poll.return_value = 1
+        mock_proc.returncode = 1
+        mock_fh = MagicMock()
+        mock_release = MagicMock()
+        patches = _connect_patches(mock_proc, mock_fh)
+
+        with patch("gateway.status.acquire_scoped_lock", return_value=(True, {})), \
+             patch("gateway.status.release_scoped_lock", mock_release), \
+             patches[0], patches[1], patches[2], patches[3], patches[4], \
+             patches[5], patches[6], patches[7], patches[8]:
+            result = await adapter.connect()
+
+        assert result is False
+        mock_release.assert_called_once_with("whatsapp-session", str(adapter._session_path))
+        assert adapter._session_lock_identity is None
 
 
 # ---------------------------------------------------------------------------

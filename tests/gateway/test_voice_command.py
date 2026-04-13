@@ -1064,7 +1064,7 @@ class TestDiscordVoiceChannelMethods:
         pcm_data = b"\x00" * 96000
 
         with patch("gateway.platforms.discord.VoiceReceiver.pcm_to_wav"), \
-             patch("tools.transcription_tools.transcribe_audio",
+             patch("gateway.voice_runtime.bridge.transcribe_voice_pipeline_audio",
                    return_value={"success": True, "transcript": "Hello"}), \
              patch("tools.voice_mode.is_whisper_hallucination", return_value=False):
             await adapter._process_voice_input(111, 42, pcm_data)
@@ -1079,7 +1079,7 @@ class TestDiscordVoiceChannelMethods:
         adapter._voice_input_callback = callback
 
         with patch("gateway.platforms.discord.VoiceReceiver.pcm_to_wav"), \
-             patch("tools.transcription_tools.transcribe_audio",
+             patch("gateway.voice_runtime.bridge.transcribe_voice_pipeline_audio",
                    return_value={"success": True, "transcript": "Thank you."}), \
              patch("tools.voice_mode.is_whisper_hallucination", return_value=True):
             await adapter._process_voice_input(111, 42, b"\x00" * 96000)
@@ -1094,7 +1094,7 @@ class TestDiscordVoiceChannelMethods:
         adapter._voice_input_callback = callback
 
         with patch("gateway.platforms.discord.VoiceReceiver.pcm_to_wav"), \
-             patch("tools.transcription_tools.transcribe_audio",
+             patch("gateway.voice_runtime.bridge.transcribe_voice_pipeline_audio",
                    return_value={"success": False, "error": "API error"}):
             await adapter._process_voice_input(111, 42, b"\x00" * 96000)
 
@@ -1852,7 +1852,7 @@ class TestPlaybackTimeout:
             with patch("discord.FFmpegPCMAudio"), \
                  patch("discord.PCMVolumeTransformer", side_effect=lambda s, **kw: s):
                 result = await adapter.play_in_voice_channel(111, "/tmp/test.mp3")
-            assert result is True
+            assert result is False
             # vc.stop() should have been called due to timeout
             mock_vc.stop.assert_called()
         finally:
@@ -1879,7 +1879,7 @@ class TestPlaybackTimeout:
             with patch("discord.FFmpegPCMAudio"), \
                  patch("discord.PCMVolumeTransformer", side_effect=lambda s, **kw: s):
                 result = await adapter.play_in_voice_channel(111, "/tmp/test.mp3")
-            assert result is True
+            assert result is False
             # stop() called to break out of the is_playing loop
             mock_vc.stop.assert_called()
         finally:

@@ -128,9 +128,30 @@ class TestGatewayRuntimeStatus:
         payload = status.read_runtime_status()
         assert payload["gateway_state"] == "running"
         assert payload["exit_reason"] is None
-        assert payload["platforms"]["discord"]["state"] == "connected"
-        assert payload["platforms"]["discord"]["error_code"] is None
-        assert payload["platforms"]["discord"]["error_message"] is None
+        discord = payload["platforms"]["discord"]
+        assert discord["state"] == "connected"
+        assert discord["error_code"] is None
+        assert discord["error_message"] is None
+
+    def test_write_runtime_status_clears_stale_platform_error_when_reconnected(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+        status.write_runtime_status(
+            platform="discord",
+            platform_state="fatal",
+            error_code="discord_token_lock",
+            error_message="Discord bot token already in use",
+        )
+        status.write_runtime_status(
+            platform="discord",
+            platform_state="connected",
+        )
+
+        payload = status.read_runtime_status()
+        discord = payload["platforms"]["discord"]
+        assert discord["state"] == "connected"
+        assert "error_code" not in discord
+        assert "error_message" not in discord
 
 
 class TestTerminatePid:

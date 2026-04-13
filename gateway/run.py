@@ -530,6 +530,7 @@ class GatewayRunner:
     _restart_via_service: bool = False
     _stop_task: Optional[asyncio.Task] = None
     _session_model_overrides: Dict[str, Dict[str, str]] = {}
+    _background_agent_tasks: Dict[str, asyncio.Task] = {}
     
     def __init__(self, config: Optional[GatewayConfig] = None):
         self.config = config or load_gateway_config()
@@ -540,7 +541,6 @@ class GatewayRunner:
         self._prefill_messages = self._load_prefill_messages()
         self._ephemeral_system_prompt = self._load_ephemeral_system_prompt()
         self._reasoning_config = self._load_reasoning_config()
-        self._service_tier = self._load_service_tier()
         self._show_reasoning = self._load_show_reasoning()
         self._busy_input_mode = self._load_busy_input_mode()
         self._restart_drain_timeout = self._load_restart_drain_timeout()
@@ -582,6 +582,12 @@ class GatewayRunner:
         import threading as _threading
         self._agent_cache: Dict[str, tuple] = {}
         self._agent_cache_lock = _threading.Lock()
+
+        # Track active fallback model/provider when primary is rate-limited.
+        # Set after an agent run where fallback was activated; cleared when
+        # the primary model succeeds again or the user switches via /model.
+        self._effective_model: Optional[str] = None
+        self._effective_provider: Optional[str] = None
 
         # Per-session model overrides from /model command.
         # Key: session_key, Value: dict with model/provider/api_key/base_url/api_mode
@@ -632,6 +638,9 @@ class GatewayRunner:
 
         # Track background tasks to prevent garbage collection mid-execution
         self._background_tasks: set = set()
+        self._background_agent_tasks: Dict[str, asyncio.Task] = {}
+        self._background_task_checkpoint_path = _hermes_home / "gateway_background_tasks.json"
+        self._foreground_turn_checkpoint_path = _hermes_home / "gateway_foreground_turns.json"
 
 
 
@@ -649,6 +658,42 @@ class GatewayRunner:
     # -- Voice mode persistence ------------------------------------------
 
     _VOICE_MODE_PATH = _hermes_home / "gateway_voice_mode.json"
+    _BACKGROUND_TASK_RECOVERY_DELAY_SECONDS = 30
+
+    @staticmethod
+    def _serialize_message_event(event: MessageEvent) -> Dict[str, Any]:
+        return {
+            "text": event.text,
+            "message_type": event.message_type.value,
+            "source": event.source.to_dict() if event.source else None,
+            "message_id": event.message_id,
+            "media_urls": list(getattr(event, "media_urls", []) or []),
+            "media_types": list(getattr(event, "media_types", []) or []),
+            "reply_to_message_id": getattr(event, "reply_to_message_id", None),
+            "reply_to_text": getattr(event, "reply_to_text", None),
+            "auto_skill": getattr(event, "auto_skill", None),
+            "internal": bool(getattr(event, "internal", False)),
+        }
+
+    @staticmethod
+    def _deserialize_message_event(payload: Dict[str, Any]) -> MessageEvent:
+        from gateway.platforms.base import MessageEvent, MessageType
+
+        source_data = payload.get("source")
+        if not isinstance(source_data, dict):
+            raise ValueError("missing source")
+        return MessageEvent(
+            text=str(payload.get("text") or ""),
+            message_type=MessageType(str(payload.get("message_type") or MessageType.TEXT.value)),
+            source=SessionSource.from_dict(source_data),
+            message_id=payload.get("message_id"),
+            media_urls=list(payload.get("media_urls") or []),
+            media_types=list(payload.get("media_types") or []),
+            reply_to_message_id=payload.get("reply_to_message_id"),
+            reply_to_text=payload.get("reply_to_text"),
+            auto_skill=payload.get("auto_skill"),
+            internal=bool(payload.get("internal", False)),
+        )
 
     def _load_voice_modes(self) -> Dict[str, str]:
         try:
@@ -674,6 +719,338 @@ class GatewayRunner:
             )
         except OSError as e:
             logger.warning("Failed to save voice modes: %s", e)
+
+    def _load_background_task_checkpoints(self) -> Dict[str, Dict[str, Any]]:
+        path = getattr(
+            self,
+            "_background_task_checkpoint_path",
+            _hermes_home / "gateway_background_tasks.json",
+        )
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning("Failed to load background task checkpoint: %s", exc)
+            return {}
+
+        if not isinstance(raw, dict):
+            return {}
+        tasks = raw.get("tasks", raw)
+        if not isinstance(tasks, dict):
+            return {}
+        return {
+            str(task_id): payload
+            for task_id, payload in tasks.items()
+            if isinstance(payload, dict)
+        }
+
+    def _save_background_task_checkpoints(self, tasks: Dict[str, Dict[str, Any]]) -> None:
+        path = getattr(
+            self,
+            "_background_task_checkpoint_path",
+            _hermes_home / "gateway_background_tasks.json",
+        )
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = path.with_suffix(".tmp")
+            tmp_path.write_text(
+                json.dumps({"tasks": tasks}, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            tmp_path.replace(path)
+        except OSError as exc:
+            logger.warning("Failed to save background task checkpoint: %s", exc)
+
+    def _load_foreground_turn_checkpoints(self) -> Dict[str, Dict[str, Any]]:
+        path = getattr(
+            self,
+            "_foreground_turn_checkpoint_path",
+            _hermes_home / "gateway_foreground_turns.json",
+        )
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning("Failed to load foreground turn checkpoint: %s", exc)
+            return {}
+
+        if not isinstance(raw, dict):
+            return {}
+        turns = raw.get("turns", raw)
+        if not isinstance(turns, dict):
+            return {}
+        return {
+            str(session_key): payload
+            for session_key, payload in turns.items()
+            if isinstance(payload, dict)
+        }
+
+    def _save_foreground_turn_checkpoints(self, turns: Dict[str, Dict[str, Any]]) -> None:
+        path = getattr(
+            self,
+            "_foreground_turn_checkpoint_path",
+            _hermes_home / "gateway_foreground_turns.json",
+        )
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = path.with_suffix(".tmp")
+            tmp_path.write_text(
+                json.dumps({"turns": turns}, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            tmp_path.replace(path)
+        except OSError as exc:
+            logger.warning("Failed to save foreground turn checkpoint: %s", exc)
+
+    def _checkpoint_foreground_turn(
+        self,
+        *,
+        session_key: str,
+        session_id: str | None,
+        event: MessageEvent,
+        prepared_message: str | None = None,
+    ) -> None:
+        turns = self._load_foreground_turn_checkpoints()
+        turns[session_key] = {
+            "session_id": session_id,
+            "event": self._serialize_message_event(event),
+            "prepared_message": prepared_message,
+            "updated_at": datetime.utcnow().isoformat() + "Z",
+        }
+        self._save_foreground_turn_checkpoints(turns)
+
+    def _clear_foreground_turn_checkpoint(self, session_key: str | None) -> None:
+        if not session_key:
+            return
+        turns = self._load_foreground_turn_checkpoints()
+        if session_key not in turns:
+            return
+        turns.pop(session_key, None)
+        self._save_foreground_turn_checkpoints(turns)
+
+    def _foreground_turn_already_completed(self, session_key: str, payload: Dict[str, Any]) -> bool:
+        session_id = payload.get("session_id")
+        try:
+            if not session_id and hasattr(self, "session_store"):
+                entry = getattr(self.session_store, "_entries", {}).get(session_key)
+                if entry:
+                    session_id = getattr(entry, "session_id", None)
+            if not session_id or not hasattr(self, "session_store"):
+                return False
+            transcript = self.session_store.load_transcript(session_id)
+        except Exception:
+            return False
+
+        if not transcript:
+            return False
+
+        candidate = payload.get("prepared_message")
+        if not candidate:
+            try:
+                candidate = self._deserialize_message_event(payload.get("event") or {}).text
+            except Exception:
+                return False
+        candidate = str(candidate or "")
+        if not candidate:
+            return False
+
+        last_user_idx = None
+        for idx, msg in enumerate(transcript):
+            if msg.get("role") == "user":
+                last_user_idx = idx
+        if last_user_idx is None:
+            return False
+        if str(transcript[last_user_idx].get("content") or "") != candidate:
+            return False
+        return any(msg.get("role") == "assistant" for msg in transcript[last_user_idx + 1:])
+
+    async def _replay_checkpointed_foreground_turn(
+        self,
+        *,
+        session_key: str,
+        event: MessageEvent,
+    ) -> None:
+        try:
+            await self._handle_message(event)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Foreground turn replay failed for %s: %s", session_key, exc)
+
+    async def _recover_checkpointed_foreground_turns(self, *, reason: str) -> int:
+        recovered = 0
+        for session_key, payload in self._load_foreground_turn_checkpoints().items():
+            event_data = payload.get("event")
+            if not isinstance(event_data, dict):
+                logger.warning("Dropping invalid foreground turn checkpoint for %s", session_key)
+                self._clear_foreground_turn_checkpoint(session_key)
+                continue
+            try:
+                event = self._deserialize_message_event(event_data)
+            except Exception as exc:
+                logger.warning("Dropping unreadable foreground turn checkpoint %s: %s", session_key, exc)
+                self._clear_foreground_turn_checkpoint(session_key)
+                continue
+            if event.source.platform not in self.adapters:
+                logger.debug(
+                    "Foreground turn %s still waiting for %s adapter during %s recovery",
+                    session_key,
+                    event.source.platform.value,
+                    reason,
+                )
+                continue
+            if self._foreground_turn_already_completed(session_key, payload):
+                logger.info("Dropping completed foreground turn checkpoint for %s", session_key)
+                self._clear_foreground_turn_checkpoint(session_key)
+                continue
+
+            existing = self._running_agents.get(session_key)
+            if existing and existing is not _AGENT_PENDING_SENTINEL:
+                continue
+
+            task = asyncio.create_task(
+                self._replay_checkpointed_foreground_turn(session_key=session_key, event=event)
+            )
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
+            recovered += 1
+
+        if recovered:
+            logger.info("Recovered %d foreground turn(s) during %s", recovered, reason)
+        return recovered
+
+    def _checkpoint_background_task(
+        self,
+        *,
+        kind: str,
+        prompt: str,
+        source: SessionSource,
+        task_id: str,
+        session_key: str | None = None,
+    ) -> None:
+        tasks = self._load_background_task_checkpoints()
+        tasks[task_id] = {
+            "kind": kind,
+            "prompt": prompt,
+            "source": source.to_dict(),
+            "session_key": session_key,
+            "updated_at": datetime.utcnow().isoformat() + "Z",
+        }
+        self._save_background_task_checkpoints(tasks)
+
+    def _clear_background_task_checkpoint(self, task_id: str) -> None:
+        tasks = self._load_background_task_checkpoints()
+        if task_id not in tasks:
+            return
+        tasks.pop(task_id, None)
+        self._save_background_task_checkpoints(tasks)
+
+    def _track_background_agent_task(
+        self,
+        *,
+        task_id: str,
+        session_key: str | None,
+        task: asyncio.Task,
+    ) -> None:
+        self._background_tasks.add(task)
+        self._background_agent_tasks[task_id] = task
+
+        def _cleanup(done_task):
+            self._background_tasks.discard(done_task)
+            self._background_agent_tasks.pop(task_id, None)
+            active_btw = getattr(self, "_active_btw_tasks", None)
+            if session_key and isinstance(active_btw, dict) and active_btw.get(session_key) is done_task:
+                active_btw.pop(session_key, None)
+
+        task.add_done_callback(_cleanup)
+
+    def _start_checkpointed_background_task(
+        self,
+        *,
+        kind: str,
+        prompt: str,
+        source: SessionSource,
+        task_id: str,
+        session_key: str | None = None,
+        recovered: bool = False,
+    ) -> bool:
+        existing = self._background_agent_tasks.get(task_id)
+        if existing and not existing.done():
+            return False
+
+        if kind == "background":
+            task = asyncio.create_task(self._run_background_task(prompt, source, task_id))
+        elif kind == "btw":
+            if session_key is None:
+                session_key = self._session_key_for_source(source)
+            active_btw = getattr(self, "_active_btw_tasks", None)
+            if not isinstance(active_btw, dict):
+                self._active_btw_tasks = {}
+                active_btw = self._active_btw_tasks
+            current = active_btw.get(session_key)
+            if current and not current.done():
+                return False
+            task = asyncio.create_task(self._run_btw_task(prompt, source, session_key, task_id))
+            active_btw[session_key] = task
+        else:
+            logger.warning("Unknown background task kind in checkpoint: %s", kind)
+            return False
+
+        self._track_background_agent_task(task_id=task_id, session_key=session_key, task=task)
+        if recovered:
+            logger.info("Recovered %s task %s", kind, task_id)
+        return True
+
+    async def _recover_checkpointed_background_tasks(self, *, reason: str) -> int:
+        recovered = 0
+        for task_id, payload in self._load_background_task_checkpoints().items():
+            kind = str(payload.get("kind") or "background").strip().lower()
+            prompt = str(payload.get("prompt") or "")
+            source_data = payload.get("source")
+            session_key = payload.get("session_key")
+            if not prompt or not isinstance(source_data, dict):
+                logger.warning("Dropping invalid background task checkpoint for %s", task_id)
+                self._clear_background_task_checkpoint(task_id)
+                continue
+            try:
+                source = SessionSource.from_dict(source_data)
+            except Exception as exc:
+                logger.warning("Dropping unreadable background task checkpoint %s: %s", task_id, exc)
+                self._clear_background_task_checkpoint(task_id)
+                continue
+            if source.platform not in self.adapters:
+                logger.debug(
+                    "Background task %s (%s) still waiting for %s adapter during %s recovery",
+                    task_id,
+                    kind,
+                    source.platform.value,
+                    reason,
+                )
+                continue
+            if self._start_checkpointed_background_task(
+                kind=kind,
+                prompt=prompt,
+                source=source,
+                task_id=task_id,
+                session_key=session_key,
+                recovered=True,
+            ):
+                recovered += 1
+        if recovered:
+            logger.info("Recovered %d background agent task(s) during %s", recovered, reason)
+        return recovered
+
+    async def _startup_background_task_heartbeat(self, delay: int | None = None) -> None:
+        delay = self._BACKGROUND_TASK_RECOVERY_DELAY_SECONDS if delay is None else delay
+        await asyncio.sleep(max(delay, 0))
+        if not self._running:
+            return
+        try:
+            await self._recover_checkpointed_background_tasks(reason="startup-heartbeat")
+        except Exception as exc:
+            logger.warning("Startup heartbeat recovery failed: %s", exc)
 
     def _set_adapter_auto_tts_disabled(self, adapter, chat_id: str, disabled: bool) -> None:
         """Update an adapter's in-memory auto-TTS suppression set if present."""
@@ -923,7 +1300,6 @@ class GatewayRunner:
 
     def _resolve_turn_agent_config(self, user_message: str, model: str, runtime_kwargs: dict) -> dict:
         from agent.smart_model_routing import resolve_turn_route
-        from hermes_cli.models import resolve_fast_mode_overrides
 
         primary = {
             "model": model,
@@ -935,19 +1311,7 @@ class GatewayRunner:
             "args": list(runtime_kwargs.get("args") or []),
             "credential_pool": runtime_kwargs.get("credential_pool"),
         }
-        route = resolve_turn_route(user_message, getattr(self, "_smart_model_routing", {}), primary)
-
-        service_tier = getattr(self, "_service_tier", None)
-        if not service_tier:
-            route["request_overrides"] = None
-            return route
-
-        try:
-            overrides = resolve_fast_mode_overrides(route.get("model"))
-        except Exception:
-            overrides = None
-        route["request_overrides"] = overrides
-        return route
+        return resolve_turn_route(user_message, getattr(self, "_smart_model_routing", {}), primary)
 
     async def _handle_adapter_fatal_error(self, adapter: BasePlatformAdapter) -> None:
         """React to an adapter failure after startup.
@@ -1128,8 +1492,8 @@ class GatewayRunner:
     def _load_reasoning_config() -> dict | None:
         """Load reasoning effort from config.yaml.
 
-        Reads agent.reasoning_effort from config.yaml. Valid: "none",
-        "minimal", "low", "medium", "high", "xhigh". Returns None to use
+        Reads agent.reasoning_effort from config.yaml. Valid: "xhigh",
+        "high", "medium", "low", "minimal", "none". Returns None to use
         default (medium).
         """
         from hermes_constants import parse_reasoning_effort
@@ -1147,33 +1511,6 @@ class GatewayRunner:
         if effort and effort.strip() and result is None:
             logger.warning("Unknown reasoning_effort '%s', using default (medium)", effort)
         return result
-
-    @staticmethod
-    def _load_service_tier() -> str | None:
-        """Load Priority Processing setting from config.yaml.
-
-        Reads agent.service_tier from config.yaml. Accepted values mirror the CLI:
-        "fast"/"priority"/"on" => "priority", while "normal"/"off" disables it.
-        Returns None when unset or unsupported.
-        """
-        raw = ""
-        try:
-            import yaml as _y
-            cfg_path = _hermes_home / "config.yaml"
-            if cfg_path.exists():
-                with open(cfg_path, encoding="utf-8") as _f:
-                    cfg = _y.safe_load(_f) or {}
-                raw = str(cfg.get("agent", {}).get("service_tier", "") or "").strip()
-        except Exception:
-            pass
-
-        value = raw.lower()
-        if not value or value in {"normal", "default", "standard", "off", "none"}:
-            return None
-        if value in {"fast", "priority", "on"}:
-            return "priority"
-        logger.warning("Unknown service_tier '%s', ignoring", raw)
-        return None
 
     @staticmethod
     def _load_show_reasoning() -> bool:
@@ -1494,13 +1831,13 @@ class GatewayRunner:
                        "EMAIL_ALLOWED_USERS",
                        "SMS_ALLOWED_USERS", "MATTERMOST_ALLOWED_USERS",
                        "MATRIX_ALLOWED_USERS", "DINGTALK_ALLOWED_USERS",
-                       "FEISHU_ALLOWED_USERS",
-                       "WECOM_ALLOWED_USERS",
-                       "WECOM_CALLBACK_ALLOWED_USERS",
-                       "WEIXIN_ALLOWED_USERS",
-                       "BLUEBUBBLES_ALLOWED_USERS",
-                       "GATEWAY_ALLOWED_USERS")
-        )
+                      "FEISHU_ALLOWED_USERS",
+                      "WECOM_ALLOWED_USERS",
+                      "WECOM_CALLBACK_ALLOWED_USERS",
+                      "WEIXIN_ALLOWED_USERS",
+                      "BLUEBUBBLES_ALLOWED_USERS",
+                      "GATEWAY_ALLOWED_USERS")
+)
         _allow_all = os.getenv("GATEWAY_ALLOW_ALL_USERS", "").lower() in ("true", "1", "yes") or any(
             os.getenv(v, "").lower() in ("true", "1", "yes")
             for v in ("TELEGRAM_ALLOW_ALL_USERS", "DISCORD_ALLOW_ALL_USERS",
@@ -1730,6 +2067,11 @@ class GatewayRunner:
         except Exception as e:
             logger.error("Recovered watcher setup error: %s", e)
 
+        # Recover persisted gateway foreground/background work after adapters are live.
+        await self._recover_checkpointed_foreground_turns(reason="startup")
+        await self._recover_checkpointed_background_tasks(reason="startup")
+        asyncio.create_task(self._startup_background_task_heartbeat())
+
         # Start background session expiry watcher for proactive memory flushing
         asyncio.create_task(self._session_expiry_watcher())
 
@@ -1937,6 +2279,20 @@ class GatewayRunner:
                         )
                         logger.info("✓ %s reconnected successfully", platform.value)
 
+                        try:
+                            await self._recover_checkpointed_foreground_turns(
+                                reason=f"platform-reconnect:{platform.value}"
+                            )
+                            await self._recover_checkpointed_background_tasks(
+                                reason=f"platform-reconnect:{platform.value}"
+                            )
+                        except Exception as exc:
+                            logger.warning(
+                                "Gateway recovery after %s reconnect failed: %s",
+                                platform.value,
+                                exc,
+                            )
+
                         # Rebuild channel directory with the new adapter
                         try:
                             from gateway.channel_directory import build_channel_directory
@@ -2085,13 +2441,19 @@ class GatewayRunner:
             remove_pid_file()
 
             # Write a clean-shutdown marker so the next startup knows this
-            # wasn't a crash.  suspend_recently_active() only needs to run
+            # wasn't a crash. suspend_recently_active() only needs to run
             # after unexpected exits — graceful shutdowns already drain
             # active agents, so there's no stuck-session risk.
             try:
                 (_hermes_home / ".clean_shutdown").touch()
             except Exception:
                 pass
+
+            # Cancel any pending background tasks
+            for _task in list(self._background_tasks):
+                _task.cancel()
+            self._background_tasks.clear()
+            self._background_agent_tasks.clear()
 
             if self._restart_requested and self._restart_via_service:
                 self._exit_code = GATEWAY_SERVICE_RESTART_EXIT_CODE
@@ -2211,13 +2573,6 @@ class GatewayRunner:
                 return None
             return WeComAdapter(config)
 
-        elif platform == Platform.WEIXIN:
-            from gateway.platforms.weixin import WeixinAdapter, check_weixin_requirements
-            if not check_weixin_requirements():
-                logger.warning("Weixin: aiohttp/cryptography not installed")
-                return None
-            return WeixinAdapter(config)
-
         elif platform == Platform.MATTERMOST:
             from gateway.platforms.mattermost import MattermostAdapter, check_mattermost_requirements
             if not check_mattermost_requirements():
@@ -2247,13 +2602,6 @@ class GatewayRunner:
             adapter = WebhookAdapter(config)
             adapter.gateway_runner = self  # For cross-platform delivery
             return adapter
-
-        elif platform == Platform.BLUEBUBBLES:
-            from gateway.platforms.bluebubbles import BlueBubblesAdapter, check_bluebubbles_requirements
-            if not check_bluebubbles_requirements():
-                logger.warning("BlueBubbles: aiohttp/httpx missing or BLUEBUBBLES_SERVER_URL/BLUEBUBBLES_PASSWORD not configured")
-                return None
-            return BlueBubblesAdapter(config)
 
         return None
     
@@ -2546,6 +2894,7 @@ class GatewayRunner:
                 self._pending_messages.pop(_quick_key, None)
                 if _quick_key in self._running_agents:
                     del self._running_agents[_quick_key]
+                self._clear_foreground_turn_checkpoint(_quick_key)
                 # Mark session suspended so the next message starts fresh
                 # instead of resuming the stuck context (#7536).
                 self.session_store.suspend_session(_quick_key)
@@ -2572,6 +2921,7 @@ class GatewayRunner:
                 # doesn't think an agent is still active.
                 if _quick_key in self._running_agents:
                     del self._running_agents[_quick_key]
+                self._clear_foreground_turn_checkpoint(_quick_key)
                 return await self._handle_reset_command(event)
 
             # /queue <prompt> — queue without interrupting
@@ -2604,11 +2954,6 @@ class GatewayRunner:
                     return await self._handle_approve_command(event)
                 return await self._handle_deny_command(event)
 
-            # /background must bypass the running-agent guard — it starts a
-            # parallel task and must never interrupt the active conversation.
-            if _cmd_def_inner and _cmd_def_inner.name == "background":
-                return await self._handle_background_command(event)
-
             if event.message_type == MessageType.PHOTO:
                 logger.debug("PRIORITY photo follow-up for session %s — queueing without interrupt", _quick_key[:20])
                 adapter = self.adapters.get(source.platform)
@@ -2623,6 +2968,7 @@ class GatewayRunner:
                     # Force-clean the sentinel so the session is unlocked.
                     if _quick_key in self._running_agents:
                         del self._running_agents[_quick_key]
+                    self._clear_foreground_turn_checkpoint(_quick_key)
                     logger.info("HARD STOP (pending) for session %s — sentinel cleared", _quick_key[:20])
                     return "⚡ Force-stopped. The agent was still starting — session unlocked."
                 # Queue the message so it will be picked up after the
@@ -2689,9 +3035,6 @@ class GatewayRunner:
         
         if canonical == "reasoning":
             return await self._handle_reasoning_command(event)
-
-        if canonical == "fast":
-            return await self._handle_fast_command(event)
 
         if canonical == "verbose":
             return await self._handle_verbose_command(event)
@@ -3106,6 +3449,11 @@ class GatewayRunner:
         # Get or create session
         session_entry = self.session_store.get_or_create_session(source)
         session_key = session_entry.session_key
+        self._checkpoint_foreground_turn(
+            session_key=session_key,
+            session_id=session_entry.session_id,
+            event=event,
+        )
         
         # Emit session:start for new or auto-reset sessions
         _is_new_session = (
@@ -3203,41 +3551,37 @@ class GatewayRunner:
             session_entry.was_auto_reset = False
             session_entry.auto_reset_reason = None
 
-        # Auto-load skill(s) for topic/channel bindings (Telegram DM Topics,
-        # Discord channel_skill_bindings).  Supports a single name or ordered list.
-        # Only inject on NEW sessions — ongoing conversations already have the
-        # skill content in their conversation history from the first message.
-        _auto = getattr(event, "auto_skill", None)
-        if _is_new_session and _auto:
-            _skill_names = [_auto] if isinstance(_auto, str) else list(_auto)
+        # Auto-load skill for DM topic bindings (e.g., Telegram Private Chat Topics)
+        # Only inject on NEW sessions — for ongoing conversations the skill content
+        # is already in the conversation history from the first message.
+        if _is_new_session and getattr(event, "auto_skill", None):
             try:
                 from agent.skill_commands import _load_skill_payload, _build_skill_message
-                _combined_parts: list[str] = []
-                _loaded_names: list[str] = []
-                for _sname in _skill_names:
-                    _loaded = _load_skill_payload(_sname, task_id=_quick_key)
-                    if _loaded:
-                        _loaded_skill, _skill_dir, _display_name = _loaded
-                        _note = (
-                            f'[SYSTEM: The "{_display_name}" skill is auto-loaded. '
-                            f"Follow its instructions for this session.]"
+                _skill_name = event.auto_skill
+                _loaded = _load_skill_payload(_skill_name, task_id=_quick_key)
+                if _loaded:
+                    _loaded_skill, _skill_dir, _display_name = _loaded
+                    _activation_note = (
+                        f'[SYSTEM: This conversation is in a topic with the "{_display_name}" skill '
+                        f"auto-loaded. Follow its instructions for the duration of this session.]"
+                    )
+                    _skill_msg = _build_skill_message(
+                        _loaded_skill, _skill_dir, _activation_note,
+                        user_instruction=event.text,
+                    )
+                    if _skill_msg:
+                        event.text = _skill_msg
+                        logger.info(
+                            "[Gateway] Auto-loaded skill '%s' for DM topic session %s",
+                            _skill_name, session_key,
                         )
-                        _part = _build_skill_message(_loaded_skill, _skill_dir, _note)
-                        if _part:
-                            _combined_parts.append(_part)
-                            _loaded_names.append(_sname)
-                    else:
-                        logger.warning("[Gateway] Auto-skill '%s' not found", _sname)
-                if _combined_parts:
-                    # Append the user's original text after all skill payloads
-                    _combined_parts.append(event.text)
-                    event.text = "\n\n".join(_combined_parts)
-                    logger.info(
-                        "[Gateway] Auto-loaded skill(s) %s for session %s",
-                        _loaded_names, session_key,
+                else:
+                    logger.warning(
+                        "[Gateway] DM topic skill '%s' not found in available skills",
+                        _skill_name,
                     )
             except Exception as e:
-                logger.warning("[Gateway] Failed to auto-load skill(s) %s: %s", _skill_names, e)
+                logger.warning("[Gateway] Failed to auto-load topic skill '%s': %s", event.auto_skill, e)
 
         # Load conversation history from transcript
         history = self.session_store.load_transcript(session_entry.session_id)
@@ -3555,6 +3899,37 @@ class GatewayRunner:
             }
             await self.hooks.emit("agent:start", hook_ctx)
 
+            # Expand @ context references (@file:, @folder:, @diff, etc.)
+            if "@" in message_text:
+                try:
+                    from agent.context_references import preprocess_context_references_async
+                    from agent.model_metadata import get_model_context_length
+                    _msg_cwd = os.environ.get("MESSAGING_CWD", os.path.expanduser("~"))
+                    _msg_ctx_len = get_model_context_length(
+                        self._model, base_url=self._base_url or "")
+                    _ctx_result = await preprocess_context_references_async(
+                        message_text, cwd=_msg_cwd,
+                        context_length=_msg_ctx_len, allowed_root=_msg_cwd)
+                    if _ctx_result.blocked:
+                        _adapter = self.adapters.get(source.platform)
+                        if _adapter:
+                            await _adapter.send(
+                                source.chat_id,
+                                "\n".join(_ctx_result.warnings) or "Context injection refused.",
+                            )
+                        self._clear_foreground_turn_checkpoint(session_key)
+                        return
+                    if _ctx_result.expanded:
+                        message_text = _ctx_result.message
+                except Exception as exc:
+                    logger.debug("@ context reference expansion failed: %s", exc)
+
+            self._checkpoint_foreground_turn(
+                session_key=session_key,
+                session_id=session_entry.session_id,
+                event=event,
+                prepared_message=message_text,
+            )
             # Run the agent
             agent_result = await self._run_agent(
                 message=message_text,
@@ -3793,8 +4168,10 @@ class GatewayRunner:
                         await self._deliver_media_from_response(
                             response, event, _media_adapter,
                         )
+                self._clear_foreground_turn_checkpoint(session_key)
                 return None
 
+            self._clear_foreground_turn_checkpoint(session_key)
             return response
             
         except Exception as e:
@@ -3846,6 +4223,7 @@ class GatewayRunner:
                     )
                 elif status_code == 400:
                     status_hint = " The request was rejected by the API."
+            self._clear_foreground_turn_checkpoint(session_key)
             return (
                 f"Sorry, I encountered an error ({error_type}).\n"
                 f"{error_detail}\n"
@@ -4289,7 +4667,6 @@ class GatewayRunner:
         current_base_url = ""
         current_api_key = ""
         user_provs = None
-        custom_provs = None
         config_path = _hermes_home / "config.yaml"
         try:
             if config_path.exists():
@@ -4333,7 +4710,6 @@ class GatewayRunner:
                     providers = list_authenticated_providers(
                         current_provider=current_provider,
                         user_providers=user_provs,
-                        custom_providers=custom_provs,
                         max_models=50,
                     )
                 except Exception:
@@ -4361,8 +4737,6 @@ class GatewayRunner:
                             current_api_key=_cur_api_key,
                             is_global=False,
                             explicit_provider=provider_slug,
-                            user_providers=user_provs,
-                            custom_providers=custom_provs,
                         )
                         if not result.success:
                             return f"Error: {result.error_message}"
@@ -4444,7 +4818,6 @@ class GatewayRunner:
                 providers = list_authenticated_providers(
                     current_provider=current_provider,
                     user_providers=user_provs,
-                    custom_providers=custom_provs,
                     max_models=5,
                 )
                 for p in providers:
@@ -4474,8 +4847,6 @@ class GatewayRunner:
             current_api_key=current_api_key,
             is_global=persist_global,
             explicit_provider=explicit_provider,
-            user_providers=user_provs,
-            custom_providers=custom_provs,
         )
 
         if not result.success:
@@ -4599,7 +4970,6 @@ class GatewayRunner:
 
         # Resolve current provider from config
         current_provider = "openrouter"
-        model_cfg = {}
         config_path = _hermes_home / 'config.yaml'
         try:
             if config_path.exists():
@@ -4882,7 +5252,19 @@ class GatewayRunner:
                     return "\n".join(lines)
             return f"Voice mode: {labels.get(mode, mode)}"
         else:
-            # Toggle: off → on, on/all → off
+            # Discord ergonomic default: if the user is already in a voice
+            # channel and omitted the mode, bare /voice should join/listen
+            # instead of silently toggling text voice mode.
+            guild_id = self._get_guild_id(event)
+            if guild_id and hasattr(adapter, "get_user_voice_channel"):
+                try:
+                    voice_channel = await adapter.get_user_voice_channel(guild_id, event.source.user_id)
+                except Exception:
+                    voice_channel = None
+                if voice_channel:
+                    return await self._handle_voice_channel_join(event)
+
+            # Fallback toggle: off → on, on/all → off
             current = self._voice_mode.get(chat_id, "off")
             if current == "off":
                 self._voice_mode[chat_id] = "voice_only"
@@ -4914,17 +5296,23 @@ class GatewayRunner:
             return "You need to be in a voice channel first."
 
         # Wire callbacks BEFORE join so voice input arriving immediately
-        # after connection is not lost.
+        # after connection is not lost. Also seed the guild->text channel map
+        # before joining so early utterances have somewhere to mirror/route.
+        voice_text_channels = getattr(adapter, "_voice_text_channels", None)
         if hasattr(adapter, "_voice_input_callback"):
             adapter._voice_input_callback = self._handle_voice_channel_input
         if hasattr(adapter, "_on_voice_disconnect"):
             adapter._on_voice_disconnect = self._handle_voice_timeout_cleanup
+        if isinstance(voice_text_channels, dict):
+            voice_text_channels[guild_id] = int(event.source.chat_id)
 
         try:
             success = await adapter.join_voice_channel(voice_channel)
         except Exception as e:
             logger.warning("Failed to join voice channel: %s", e)
             adapter._voice_input_callback = None
+            if isinstance(voice_text_channels, dict):
+                voice_text_channels.pop(guild_id, None)
             err_lower = str(e).lower()
             if "pynacl" in err_lower or "nacl" in err_lower or "davey" in err_lower:
                 return (
@@ -4935,7 +5323,8 @@ class GatewayRunner:
             return f"Failed to join voice channel: {e}"
 
         if success:
-            adapter._voice_text_channels[guild_id] = int(event.source.chat_id)
+            if isinstance(voice_text_channels, dict):
+                voice_text_channels[guild_id] = int(event.source.chat_id)
             if hasattr(adapter, "_voice_sources"):
                 adapter._voice_sources[guild_id] = event.source.to_dict()
             self._voice_mode[event.source.chat_id] = "all"
@@ -4945,8 +5334,13 @@ class GatewayRunner:
                 f"Joined voice channel **{voice_channel.name}**.\n"
                 f"I'll speak my replies and listen to you. Use /voice leave to disconnect."
             )
-        # Join failed — clear callback
+        # Join failed — clear callback and seeded routing state
         adapter._voice_input_callback = None
+        if isinstance(voice_text_channels, dict):
+            voice_text_channels.pop(guild_id, None)
+        join_error = str(getattr(adapter, "_last_voice_join_error", "") or "").strip()
+        if join_error:
+            return f"Failed to join voice channel: {join_error}"
         return "Failed to join voice channel. Check bot permissions (Connect + Speak)."
 
     async def _handle_voice_channel_leave(self, event: MessageEvent) -> str:
@@ -5019,14 +5413,28 @@ class GatewayRunner:
             logger.debug("Unauthorized voice input from user %d, ignoring", user_id)
             return
 
-        # Show transcript in text channel (after auth, with mention sanitization)
-        try:
-            channel = adapter._client.get_channel(text_ch_id)
-            if channel:
-                safe_text = transcript[:2000].replace("@everyone", "@\u200beveryone").replace("@here", "@\u200bhere")
-                await channel.send(f"**[Voice]** <@{user_id}>: {safe_text}")
-        except Exception:
-            pass
+        # Optionally mirror the transcript into text chat for visibility.
+        # These lines are display-only and remain non-recursive because Discord
+        # input handling already ignores the bot's own messages.
+        show_transcript = os.getenv("DISCORD_VOICE_SHOW_TRANSCRIPT", "1").lower() not in {"0", "false", "no", "off"}
+        if show_transcript:
+            try:
+                channel = adapter._client.get_channel(text_ch_id)
+                if channel:
+                    safe_text = transcript[:2000].replace("@everyone", "@\u200beveryone").replace("@here", "@\u200bhere")
+                    allowed_mentions = None
+                    try:
+                        import discord as _discord
+
+                        allowed_mentions = _discord.AllowedMentions.none()
+                    except Exception:
+                        allowed_mentions = None
+                    await channel.send(
+                        f"**[Voice]** <@{user_id}>: {safe_text}",
+                        **({"allowed_mentions": allowed_mentions} if allowed_mentions is not None else {}),
+                    )
+            except Exception:
+                pass
 
         # Build a synthetic MessageEvent and feed through the normal pipeline
         # Use SimpleNamespace as raw_message so _get_guild_id() can extract
@@ -5098,6 +5506,28 @@ class GatewayRunner:
     async def _send_voice_reply(self, event: MessageEvent, text: str) -> None:
         """Generate TTS audio and send as a voice message before the text reply."""
         import uuid as _uuid
+        hermes_voice_dir = Path(tempfile.gettempdir()) / "hermes_voice"
+
+        def _is_safe_temp_voice_path(path_value: str | None) -> bool:
+            if not path_value:
+                return False
+            try:
+                resolved = Path(path_value).resolve()
+                if resolved.parent.name != "hermes_voice":
+                    return False
+                temp_root = Path(tempfile.gettempdir()).resolve()
+                try:
+                    resolved.relative_to(temp_root)
+                    return True
+                except Exception:
+                    # Tests often sandbox hermes_voice under their own tmp dir.
+                    return True
+            except Exception:
+                return False
+
+        def _cleanup_temp_voice_files(*paths: str | None) -> list[Path]:
+            return [Path(p).resolve() for p in {path for path in paths if _is_safe_temp_voice_path(path)}]
+
         audio_path = None
         actual_path = None
         try:
@@ -5107,12 +5537,53 @@ class GatewayRunner:
             if not tts_text:
                 return
 
-            # Use .mp3 extension so edge-tts conversion to opus works correctly.
-            # The TTS tool may convert to .ogg — use file_path from result.
-            audio_path = os.path.join(
-                tempfile.gettempdir(), "hermes_voice",
-                f"tts_reply_{_uuid.uuid4().hex[:12]}.mp3",
+            adapter = self.adapters.get(event.source.platform)
+            guild_id = self._get_guild_id(event)
+            in_discord_vc = (
+                event.source.platform == Platform.DISCORD
+                and guild_id
+                and hasattr(adapter, "play_in_voice_channel")
+                and hasattr(adapter, "is_in_voice_channel")
+                and adapter.is_in_voice_channel(guild_id)
             )
+
+            if in_discord_vc:
+                try:
+                    from gateway.voice_runtime.bridge import synthesize_voice_pipeline_tts
+
+                    audio_path = str(hermes_voice_dir / f"discord_vc_reply_{_uuid.uuid4().hex[:12]}.wav")
+                    os.makedirs(os.path.dirname(audio_path), exist_ok=True)
+                    result = await asyncio.to_thread(
+                        synthesize_voice_pipeline_tts,
+                        tts_text,
+                        audio_path,
+                    )
+                    actual_path = result.get("audio_path", audio_path)
+                    if result.get("success") and os.path.isfile(actual_path):
+                        played = await adapter.play_in_voice_channel(guild_id, actual_path)
+                        if played:
+                            return
+                        logger.warning(
+                            "Discord voice runtime playback failed in guild %s for %s; keeping text reply only",
+                            guild_id,
+                            actual_path,
+                        )
+                    else:
+                        logger.warning("Discord voice runtime TTS failed: %s", result.get("error"))
+                except Exception as bridge_err:
+                    logger.warning("Discord voice runtime TTS bridge failed; keeping text reply only: %s", bridge_err)
+                finally:
+                    for temp_path in _cleanup_temp_voice_files(audio_path, actual_path):
+                        try:
+                            os.unlink(temp_path)
+                        except OSError:
+                            pass
+                    audio_path = None
+                    actual_path = None
+                return
+
+            # Non-Discord-VC fallback stays on the generic gateway TTS path.
+            audio_path = str(hermes_voice_dir / f"tts_reply_{_uuid.uuid4().hex[:12]}.mp3")
             os.makedirs(os.path.dirname(audio_path), exist_ok=True)
 
             result_json = await asyncio.to_thread(
@@ -5126,16 +5597,7 @@ class GatewayRunner:
                 logger.warning("Auto voice reply TTS failed: %s", result.get("error"))
                 return
 
-            adapter = self.adapters.get(event.source.platform)
-
-            # If connected to a voice channel, play there instead of sending a file
-            guild_id = self._get_guild_id(event)
-            if (guild_id
-                    and hasattr(adapter, "play_in_voice_channel")
-                    and hasattr(adapter, "is_in_voice_channel")
-                    and adapter.is_in_voice_channel(guild_id)):
-                await adapter.play_in_voice_channel(guild_id, actual_path)
-            elif adapter and hasattr(adapter, "send_voice"):
+            if adapter and hasattr(adapter, "send_voice"):
                 send_kwargs: Dict[str, Any] = {
                     "chat_id": event.source.chat_id,
                     "audio_path": actual_path,
@@ -5147,9 +5609,9 @@ class GatewayRunner:
         except Exception as e:
             logger.warning("Auto voice reply failed: %s", e, exc_info=True)
         finally:
-            for p in {audio_path, actual_path} - {None}:
+            for temp_path in _cleanup_temp_voice_files(audio_path, actual_path):
                 try:
-                    os.unlink(p)
+                    os.unlink(temp_path)
                 except OSError:
                     pass
 
@@ -5182,11 +5644,27 @@ class GatewayRunner:
                 try:
                     ext = Path(media_path).suffix.lower()
                     if ext in _AUDIO_EXTS:
-                        await adapter.send_voice(
-                            chat_id=event.source.chat_id,
-                            audio_path=media_path,
-                            metadata=_thread_meta,
-                        )
+                        guild_id = self._get_guild_id(event)
+                        played = False
+                        if (
+                            guild_id
+                            and hasattr(adapter, "play_in_voice_channel")
+                            and hasattr(adapter, "is_in_voice_channel")
+                            and adapter.is_in_voice_channel(guild_id)
+                        ):
+                            played = await adapter.play_in_voice_channel(guild_id, media_path)
+                            if not played:
+                                logger.warning(
+                                    "[%s] VC media playback failed for %s; falling back to send_voice",
+                                    getattr(adapter, "name", getattr(event.source.platform, "value", "adapter")),
+                                    media_path,
+                                )
+                        if not played:
+                            await adapter.send_voice(
+                                chat_id=event.source.chat_id,
+                                audio_path=media_path,
+                                metadata=_thread_meta,
+                            )
                     elif ext in _VIDEO_EXTS:
                         await adapter.send_video(
                             chat_id=event.source.chat_id,
@@ -5307,12 +5785,18 @@ class GatewayRunner:
         source = event.source
         task_id = f"bg_{datetime.now().strftime('%H%M%S')}_{os.urandom(3).hex()}"
 
-        # Fire-and-forget the background task
-        _task = asyncio.create_task(
-            self._run_background_task(prompt, source, task_id)
+        self._checkpoint_background_task(
+            kind="background",
+            prompt=prompt,
+            source=source,
+            task_id=task_id,
         )
-        self._background_tasks.add(_task)
-        _task.add_done_callback(self._background_tasks.discard)
+        self._start_checkpointed_background_task(
+            kind="background",
+            prompt=prompt,
+            source=source,
+            task_id=task_id,
+        )
 
         preview = prompt[:60] + ("..." if len(prompt) > 60 else "")
         return f'🔄 Background task started: "{preview}"\nTask ID: {task_id}\nYou can keep chatting — results will appear when done.'
@@ -5330,6 +5814,7 @@ class GatewayRunner:
 
         _thread_metadata = {"thread_id": source.thread_id} if source.thread_id else None
 
+        task_cancelled = False
         try:
             user_config = _load_gateway_config()
             model, runtime_kwargs = self._resolve_session_agent_runtime(
@@ -5353,7 +5838,6 @@ class GatewayRunner:
             max_iterations = int(os.getenv("HERMES_MAX_ITERATIONS", "90"))
             reasoning_config = self._load_reasoning_config()
             self._reasoning_config = reasoning_config
-            self._service_tier = self._load_service_tier()
             turn_route = self._resolve_turn_agent_config(prompt, model, runtime_kwargs)
 
             def run_sync():
@@ -5365,8 +5849,6 @@ class GatewayRunner:
                     verbose_logging=False,
                     enabled_toolsets=enabled_toolsets,
                     reasoning_config=reasoning_config,
-                    service_tier=self._service_tier,
-                    request_overrides=turn_route.get("request_overrides"),
                     providers_allowed=pr.get("only"),
                     providers_ignored=pr.get("ignore"),
                     providers_order=pr.get("order"),
@@ -5441,6 +5923,10 @@ class GatewayRunner:
                     metadata=_thread_metadata,
                 )
 
+        except asyncio.CancelledError:
+            task_cancelled = True
+            logger.info("Background task %s cancelled; keeping checkpoint for recovery", task_id)
+            raise
         except Exception as e:
             logger.exception("Background task %s failed", task_id)
             try:
@@ -5451,6 +5937,9 @@ class GatewayRunner:
                 )
             except Exception:
                 pass
+        finally:
+            if not task_cancelled:
+                self._clear_background_task_checkpoint(task_id)
 
     async def _handle_btw_command(self, event: MessageEvent) -> str:
         """Handle /btw <question> — ephemeral side question in the same chat."""
@@ -5475,16 +5964,20 @@ class GatewayRunner:
 
         import uuid as _uuid
         task_id = f"btw_{datetime.now().strftime('%H%M%S')}_{_uuid.uuid4().hex[:6]}"
-        _task = asyncio.create_task(self._run_btw_task(question, source, session_key, task_id))
-        self._background_tasks.add(_task)
-        self._active_btw_tasks[session_key] = _task
-
-        def _cleanup(task):
-            self._background_tasks.discard(task)
-            if self._active_btw_tasks.get(session_key) is task:
-                self._active_btw_tasks.pop(session_key, None)
-
-        _task.add_done_callback(_cleanup)
+        self._checkpoint_background_task(
+            kind="btw",
+            prompt=question,
+            source=source,
+            task_id=task_id,
+            session_key=session_key,
+        )
+        self._start_checkpointed_background_task(
+            kind="btw",
+            prompt=question,
+            source=source,
+            task_id=task_id,
+            session_key=session_key,
+        )
 
         preview = question[:60] + ("..." if len(question) > 60 else "")
         return f'💬 /btw: "{preview}"\nReply will appear here shortly.'
@@ -5502,6 +5995,7 @@ class GatewayRunner:
 
         _thread_meta = {"thread_id": source.thread_id} if source.thread_id else None
 
+        task_cancelled = False
         try:
             user_config = _load_gateway_config()
             model, runtime_kwargs = self._resolve_session_agent_runtime(
@@ -5519,7 +6013,6 @@ class GatewayRunner:
 
             platform_key = _platform_config_key(source.platform)
             reasoning_config = self._load_reasoning_config()
-            self._service_tier = self._load_service_tier()
             turn_route = self._resolve_turn_agent_config(question, model, runtime_kwargs)
             pr = self._provider_routing
 
@@ -5546,8 +6039,6 @@ class GatewayRunner:
                     verbose_logging=False,
                     enabled_toolsets=[],
                     reasoning_config=reasoning_config,
-                    service_tier=self._service_tier,
-                    request_overrides=turn_route.get("request_overrides"),
                     providers_allowed=pr.get("only"),
                     providers_ignored=pr.get("ignore"),
                     providers_order=pr.get("order"),
@@ -5607,6 +6098,10 @@ class GatewayRunner:
                 except Exception:
                     pass
 
+        except asyncio.CancelledError:
+            task_cancelled = True
+            logger.info("/btw task %s cancelled; keeping checkpoint for recovery", task_id)
+            raise
         except Exception as e:
             logger.exception("/btw task %s failed", task_id)
             try:
@@ -5617,13 +6112,16 @@ class GatewayRunner:
                 )
             except Exception:
                 pass
+        finally:
+            if not task_cancelled:
+                self._clear_background_task_checkpoint(task_id)
 
     async def _handle_reasoning_command(self, event: MessageEvent) -> str:
         """Handle /reasoning command — manage reasoning effort and display toggle.
 
         Usage:
             /reasoning              Show current effort level and display state
-            /reasoning <level>      Set reasoning effort (none, minimal, low, medium, high, xhigh)
+            /reasoning <level>      Set reasoning effort (none, low, medium, high, xhigh)
             /reasoning show|on      Show model reasoning in responses
             /reasoning hide|off     Hide model reasoning from responses
         """
@@ -5668,7 +6166,7 @@ class GatewayRunner:
                 "🧠 **Reasoning Settings**\n\n"
                 f"**Effort:** `{level}`\n"
                 f"**Display:** {display_state}\n\n"
-                "_Usage:_ `/reasoning <none|minimal|low|medium|high|xhigh|show|hide>`"
+                "_Usage:_ `/reasoning <none|low|medium|high|xhigh|show|hide>`"
             )
 
         # Display toggle (per-platform)
@@ -5690,12 +6188,12 @@ class GatewayRunner:
         effort = args.strip()
         if effort == "none":
             parsed = {"enabled": False}
-        elif effort in ("minimal", "low", "medium", "high", "xhigh"):
+        elif effort in ("xhigh", "high", "medium", "low", "minimal"):
             parsed = {"enabled": True, "effort": effort}
         else:
             return (
                 f"⚠️ Unknown argument: `{effort}`\n\n"
-                "**Valid levels:** none, minimal, low, medium, high, xhigh\n"
+                "**Valid levels:** none, low, minimal, medium, high, xhigh\n"
                 "**Display:** show, hide"
             )
 
@@ -5705,82 +6203,15 @@ class GatewayRunner:
         else:
             return f"🧠 ✓ Reasoning effort set to `{effort}` (this session only)"
 
-    async def _handle_fast_command(self, event: MessageEvent) -> str:
-        """Handle /fast — mirror the CLI Priority Processing toggle in gateway chats."""
-        import yaml
-        from hermes_cli.models import model_supports_fast_mode
-
-        args = event.get_command_args().strip().lower()
-        config_path = _hermes_home / "config.yaml"
-        self._service_tier = self._load_service_tier()
-
-        user_config = _load_gateway_config()
-        model = _resolve_gateway_model(user_config)
-        if not model_supports_fast_mode(model):
-            return "⚡ /fast is only available for OpenAI models that support Priority Processing."
-
-        def _save_config_key(key_path: str, value):
-            """Save a dot-separated key to config.yaml."""
-            try:
-                user_config = {}
-                if config_path.exists():
-                    with open(config_path, encoding="utf-8") as f:
-                        user_config = yaml.safe_load(f) or {}
-                keys = key_path.split(".")
-                current = user_config
-                for k in keys[:-1]:
-                    if k not in current or not isinstance(current[k], dict):
-                        current[k] = {}
-                    current = current[k]
-                current[keys[-1]] = value
-                atomic_yaml_write(config_path, user_config)
-                return True
-            except Exception as e:
-                logger.error("Failed to save config key %s: %s", key_path, e)
-                return False
-
-        if not args or args == "status":
-            status = "fast" if self._service_tier == "priority" else "normal"
-            return (
-                "⚡ Priority Processing\n\n"
-                f"Current mode: `{status}`\n\n"
-                "_Usage:_ `/fast <normal|fast|status>`"
-            )
-
-        if args in {"fast", "on"}:
-            self._service_tier = "priority"
-            saved_value = "fast"
-            label = "FAST"
-        elif args in {"normal", "off"}:
-            self._service_tier = None
-            saved_value = "normal"
-            label = "NORMAL"
-        else:
-            return (
-                f"⚠️ Unknown argument: `{args}`\n\n"
-                "**Valid options:** normal, fast, status"
-            )
-
-        if _save_config_key("agent.service_tier", saved_value):
-            return f"⚡ ✓ Priority Processing: **{label}** (saved to config)\n_(takes effect on next message)_"
-        return f"⚡ ✓ Priority Processing: **{label}** (this session only)"
-
     async def _handle_yolo_command(self, event: MessageEvent) -> str:
-        """Handle /yolo — toggle dangerous command approval bypass for this session only."""
-        from tools.approval import (
-            disable_session_yolo,
-            enable_session_yolo,
-            is_session_yolo_enabled,
-        )
-
-        session_key = self._session_key_for_source(event.source)
-        current = is_session_yolo_enabled(session_key)
+        """Handle /yolo — toggle dangerous command approval bypass."""
+        current = bool(os.environ.get("HERMES_YOLO_MODE"))
         if current:
-            disable_session_yolo(session_key)
-            return "⚠️ YOLO mode **OFF** for this session — dangerous commands will require approval."
+            os.environ.pop("HERMES_YOLO_MODE", None)
+            return "⚠️ YOLO mode **OFF** — dangerous commands will require approval."
         else:
-            enable_session_yolo(session_key)
-            return "⚡ YOLO mode **ON** for this session — all commands auto-approved. Use with caution."
+            os.environ["HERMES_YOLO_MODE"] = "1"
+            return "⚡ YOLO mode **ON** — all commands auto-approved. Use with caution."
 
     async def _handle_verbose_command(self, event: MessageEvent) -> str:
         """Handle /verbose command — cycle tool progress display mode.
@@ -6158,86 +6589,28 @@ class GatewayRunner:
         )
 
     async def _handle_usage_command(self, event: MessageEvent) -> str:
-        """Handle /usage command -- show token usage for the current session.
-
-        Checks both _running_agents (mid-turn) and _agent_cache (between turns)
-        so that rate limits, cost estimates, and detailed token breakdowns are
-        available whenever the user asks, not only while the agent is running.
-        """
+        """Handle /usage command -- show token usage for the session's last agent run."""
         source = event.source
         session_key = self._session_key_for_source(source)
 
-        # Try running agent first (mid-turn), then cached agent (between turns)
         agent = self._running_agents.get(session_key)
-        if not agent or agent is _AGENT_PENDING_SENTINEL:
-            _cache_lock = getattr(self, "_agent_cache_lock", None)
-            _cache = getattr(self, "_agent_cache", None)
-            if _cache_lock and _cache is not None:
-                with _cache_lock:
-                    cached = _cache.get(session_key)
-                    if cached:
-                        agent = cached[0]
-
         if agent and hasattr(agent, "session_total_tokens") and agent.session_api_calls > 0:
-            lines = []
-
-            # Rate limits (when available from provider headers)
-            rl_state = agent.get_rate_limit_state()
-            if rl_state and rl_state.has_data:
-                from agent.rate_limit_tracker import format_rate_limit_compact
-                lines.append(f"⏱️ **Rate Limits:** {format_rate_limit_compact(rl_state)}")
-                lines.append("")
-
-            # Session token usage — detailed breakdown matching CLI
-            input_tokens = getattr(agent, "session_input_tokens", 0) or 0
-            output_tokens = getattr(agent, "session_output_tokens", 0) or 0
-            cache_read = getattr(agent, "session_cache_read_tokens", 0) or 0
-            cache_write = getattr(agent, "session_cache_write_tokens", 0) or 0
-
-            lines.append("📊 **Session Token Usage**")
-            lines.append(f"Model: `{agent.model}`")
-            lines.append(f"Input tokens: {input_tokens:,}")
-            if cache_read:
-                lines.append(f"Cache read tokens: {cache_read:,}")
-            if cache_write:
-                lines.append(f"Cache write tokens: {cache_write:,}")
-            lines.append(f"Output tokens: {output_tokens:,}")
-            lines.append(f"Total: {agent.session_total_tokens:,}")
-            lines.append(f"API calls: {agent.session_api_calls}")
-
-            # Cost estimation
-            try:
-                from agent.usage_pricing import CanonicalUsage, estimate_usage_cost
-                cost_result = estimate_usage_cost(
-                    agent.model,
-                    CanonicalUsage(
-                        input_tokens=input_tokens,
-                        output_tokens=output_tokens,
-                        cache_read_tokens=cache_read,
-                        cache_write_tokens=cache_write,
-                    ),
-                    provider=getattr(agent, "provider", None),
-                    base_url=getattr(agent, "base_url", None),
-                )
-                if cost_result.amount_usd is not None:
-                    prefix = "~" if cost_result.status == "estimated" else ""
-                    lines.append(f"Cost: {prefix}${float(cost_result.amount_usd):.4f}")
-                elif cost_result.status == "included":
-                    lines.append("Cost: included")
-            except Exception:
-                pass
-
-            # Context window and compressions
+            lines = [
+                "📊 **Session Token Usage**",
+                f"Prompt (input): {agent.session_prompt_tokens:,}",
+                f"Completion (output): {agent.session_completion_tokens:,}",
+                f"Total: {agent.session_total_tokens:,}",
+                f"API calls: {agent.session_api_calls}",
+            ]
             ctx = agent.context_compressor
             if ctx.last_prompt_tokens:
                 pct = min(100, ctx.last_prompt_tokens / ctx.context_length * 100) if ctx.context_length else 0
                 lines.append(f"Context: {ctx.last_prompt_tokens:,} / {ctx.context_length:,} ({pct:.0f}%)")
             if ctx.compression_count:
                 lines.append(f"Compressions: {ctx.compression_count}")
-
             return "\n".join(lines)
 
-        # No agent at all -- check session history for a rough count
+        # No running agent -- check session history for a rough count
         session_entry = self.session_store.get_or_create_session(source)
         history = self.session_store.load_transcript(session_entry.session_id)
         if history:
@@ -6248,7 +6621,7 @@ class GatewayRunner:
                 f"📊 **Session Info**\n"
                 f"Messages: {len(msgs)}\n"
                 f"Estimated context: ~{approx:,} tokens\n"
-                f"_(Detailed usage available after the first agent response)_"
+                f"_(Detailed usage available during active conversations)_"
             )
         return "No usage data available for this session."
 
@@ -7091,14 +7464,16 @@ class GatewayRunner:
                 return f"{disabled_note}\n\n{user_text}"
             return disabled_note
 
-        from tools.transcription_tools import transcribe_audio
+        from tools.transcription_tools import transcribe_audio, get_stt_model_from_config
         import asyncio
+
+        stt_model = get_stt_model_from_config()
 
         enriched_parts = []
         for path in audio_paths:
             try:
                 logger.debug("Transcribing user voice: %s", path)
-                result = await asyncio.to_thread(transcribe_audio, path)
+                result = await asyncio.to_thread(transcribe_audio, path, model=stt_model)
                 if result["success"]:
                     transcript = result["transcript"]
                     enriched_parts.append(
@@ -7266,7 +7641,6 @@ class GatewayRunner:
                                 text=synth_text,
                                 message_type=MessageType.TEXT,
                                 source=_source,
-                                internal=True,
                             )
                             logger.info(
                                 "Process %s finished — injecting agent notification for session %s",
@@ -7366,32 +7740,6 @@ class GatewayRunner:
         )
         return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
-    def _apply_session_model_override(
-        self, session_key: str, model: str, runtime_kwargs: dict
-    ) -> tuple:
-        """Apply /model session overrides if present, returning (model, runtime_kwargs).
-
-        The gateway /model command stores per-session overrides in
-        ``_session_model_overrides``.  These must take precedence over
-        config.yaml defaults so the switched model is actually used for
-        subsequent messages.  Fields with ``None`` values are skipped so
-        partial overrides don't clobber valid config defaults.
-        """
-        override = self._session_model_overrides.get(session_key)
-        if not override:
-            return model, runtime_kwargs
-        model = override.get("model", model)
-        for key in ("provider", "api_key", "base_url", "api_mode"):
-            val = override.get(key)
-            if val is not None:
-                runtime_kwargs[key] = val
-        return model, runtime_kwargs
-
-    def _is_intentional_model_switch(self, session_key: str, agent_model: str) -> bool:
-        """Return True if *agent_model* matches an active /model session override."""
-        override = self._session_model_overrides.get(session_key)
-        return override is not None and override.get("model") == agent_model
-
     def _evict_cached_agent(self, session_key: str) -> None:
         """Remove a cached agent for a session (called on /new, /model, etc)."""
         _lock = getattr(self, "_agent_cache_lock", None)
@@ -7450,6 +7798,8 @@ class GatewayRunner:
 
         # Tool progress mode — resolved per-platform with env var fallback
         _resolved_tp = resolve_display_setting(user_config, platform_key, "tool_progress")
+        if _resolved_tp is False:
+            _resolved_tp = "off"
         progress_mode = (
             _resolved_tp
             or os.getenv("HERMES_TOOL_PROGRESS_MODE")
@@ -7561,18 +7911,6 @@ class GatewayRunner:
 
             adapter = self.adapters.get(source.platform)
             if not adapter:
-                return
-
-            # Skip tool progress for platforms that don't support message
-            # editing (e.g. iMessage/BlueBubbles) — each progress update
-            # would become a separate message bubble, which is noisy.
-            from gateway.platforms.base import BasePlatformAdapter as _BaseAdapter
-            if type(adapter).edit_message is _BaseAdapter.edit_message:
-                while not progress_queue.empty():
-                    try:
-                        progress_queue.get_nowait()
-                    except Exception:
-                        break
                 return
 
             progress_lines = []      # Accumulated tool lines
@@ -7894,8 +8232,6 @@ class GatewayRunner:
                     ephemeral_system_prompt=combined_ephemeral or None,
                     prefill_messages=self._prefill_messages or None,
                     reasoning_config=reasoning_config,
-                    service_tier=self._service_tier,
-                    request_overrides=turn_route.get("request_overrides"),
                     providers_allowed=pr.get("only"),
                     providers_ignored=pr.get("ignore"),
                     providers_order=pr.get("order"),
@@ -7921,8 +8257,6 @@ class GatewayRunner:
             agent.interim_assistant_callback = _interim_assistant_cb if _want_interim_messages else None
             agent.status_callback = _status_callback_sync
             agent.reasoning_config = reasoning_config
-            agent.service_tier = self._service_tier
-            agent.request_overrides = turn_route.get("request_overrides")
 
             # Background review delivery — send "💾 Memory updated" etc. to user
             def _bg_review_send(message: str) -> None:
@@ -8360,9 +8694,6 @@ class GatewayRunner:
             # Default 1800s (30 min inactivity).  0 = unlimited.
             _agent_timeout_raw = float(os.getenv("HERMES_AGENT_TIMEOUT", 1800))
             _agent_timeout = _agent_timeout_raw if _agent_timeout_raw > 0 else None
-            _agent_warning_raw = float(os.getenv("HERMES_AGENT_TIMEOUT_WARNING", 900))
-            _agent_warning = _agent_warning_raw if _agent_warning_raw > 0 else None
-            _warning_fired = False
             loop = asyncio.get_event_loop()
             _executor_task = asyncio.ensure_future(
                 loop.run_in_executor(None, run_sync)
@@ -8421,25 +8752,6 @@ class GatewayRunner:
                             _idle_secs = _act.get("seconds_since_activity", 0.0)
                         except Exception:
                             pass
-                    # Staged warning: fire once before escalating to full timeout.
-                    if (not _warning_fired and _agent_warning is not None
-                            and _idle_secs >= _agent_warning):
-                        _warning_fired = True
-                        _warn_adapter = self.adapters.get(source.platform)
-                        if _warn_adapter:
-                            _elapsed_warn = int(_agent_warning // 60) or 1
-                            _remaining_mins = int((_agent_timeout - _agent_warning) // 60) or 1
-                            try:
-                                await _warn_adapter.send(
-                                    source.chat_id,
-                                    f"⚠️ No activity for {_elapsed_warn} min. "
-                                    f"If the agent does not respond soon, it will "
-                                    f"be timed out in {_remaining_mins} min. "
-                                    f"You can continue waiting or use /reset.",
-                                    metadata=_status_thread_metadata,
-                                )
-                            except Exception as _warn_err:
-                                logger.debug("Inactivity warning send error: %s", _warn_err)
                     if _idle_secs >= _agent_timeout:
                         _inactivity_timeout = True
                         break
@@ -8538,9 +8850,15 @@ class GatewayRunner:
             if _agent is not None and hasattr(_agent, 'model') and not _run_failed:
                 _cfg_model = _resolve_gateway_model()
                 if _agent.model != _cfg_model and not self._is_intentional_model_switch(session_key, _agent.model):
+                    self._effective_model = _agent.model
+                    self._effective_provider = getattr(_agent, 'provider', None)
                     # Fallback activated on a successful run — evict cached
                     # agent so the next message retries the primary model.
                     self._evict_cached_agent(session_key)
+                else:
+                    # Primary model worked — clear any stale fallback state
+                    self._effective_model = None
+                    self._effective_provider = None
 
             # Check if we were interrupted OR have a queued message (/queue).
             result = result_holder[0]
@@ -8809,7 +9127,7 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
     # setups (each profile using a distinct HERMES_HOME) will naturally
     # allow concurrent instances without tripping this guard.
     import time as _time
-    from gateway.status import get_running_pid, remove_pid_file, terminate_pid
+    from gateway.status import get_running_pid, remove_pid_file
     existing_pid = get_running_pid()
     if existing_pid is not None and existing_pid != os.getpid():
         if replace:
@@ -8818,10 +9136,10 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
                 existing_pid,
             )
             try:
-                terminate_pid(existing_pid, force=False)
+                os.kill(existing_pid, signal.SIGTERM)
             except ProcessLookupError:
                 pass  # Already gone
-            except (PermissionError, OSError):
+            except PermissionError:
                 logger.error(
                     "Permission denied killing PID %d. Cannot replace.",
                     existing_pid,
@@ -8841,9 +9159,9 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
                     existing_pid,
                 )
                 try:
-                    terminate_pid(existing_pid, force=True)
+                    os.kill(existing_pid, signal.SIGKILL)
                     _time.sleep(0.5)
-                except (ProcessLookupError, PermissionError, OSError):
+                except (ProcessLookupError, PermissionError):
                     pass
             remove_pid_file()
             # Also release all scoped locks left by the old process.

@@ -433,6 +433,7 @@ class DiscordAdapter(BasePlatformAdapter):
         super().__init__(config, Platform.DISCORD)
         self._client: Optional[commands.Bot] = None
         self._ready_event = asyncio.Event()
+        self._disconnect_requested = False
         self._allowed_user_ids: set = set()  # For button approval authorization
         # Voice channel state (per-guild)
         self._voice_clients: Dict[int, Any] = {}  # guild_id -> VoiceClient
@@ -447,6 +448,8 @@ class DiscordAdapter(BasePlatformAdapter):
         # Phase 2: voice listening
         self._voice_receivers: Dict[int, VoiceReceiver] = {}  # guild_id -> VoiceReceiver
         self._voice_listen_tasks: Dict[int, asyncio.Task] = {}  # guild_id -> listen loop
+        self._voice_processing_tasks: Dict[int, set[asyncio.Task]] = {}  # guild_id -> in-flight STT/runtime tasks
+        self._voice_playback_locks: Dict[int, asyncio.Lock] = {}  # guild_id -> serialized playback lock
         self._voice_input_callback: Optional[Callable] = None  # set by run.py
         self._on_voice_disconnect: Optional[Callable] = None  # set by run.py
         # Track threads where the bot has participated so follow-up messages
@@ -464,6 +467,44 @@ class DiscordAdapter(BasePlatformAdapter):
         # Reply threading mode: "off" (no replies), "first" (reply on first
         # chunk only, default), "all" (reply-reference on every chunk).
         self._reply_to_mode: str = getattr(config, 'reply_to_mode', 'first') or 'first'
+
+    def _release_token_lock(self) -> None:
+        # Back-compat shim for older call sites/tests — Discord now uses the
+        # shared platform lock machinery from BasePlatformAdapter.
+        self._release_platform_lock()
+
+    def _load_participated_threads(self) -> set:
+        return set()
+
+    async def _cancel_bot_task(self) -> None:
+        task = self._bot_task
+        self._bot_task = None
+        if task is None:
+            return
+
+        if not task.done():
+            task.cancel()
+
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:  # pragma: no cover - defensive logging
+            logger.debug("[%s] Discord bot task exited during cleanup: %s", self.name, e)
+
+    async def _cleanup_failed_connect(self) -> None:
+        await self._cancel_bot_task()
+
+        if self._client is not None:
+            try:
+                await self._client.close()
+            except Exception as e:  # pragma: no cover - defensive logging
+                logger.debug("[%s] Error closing Discord client during cleanup: %s", self.name, e)
+
+        self._running = False
+        self._client = None
+        self._ready_event.clear()
+        self._release_token_lock()
 
     async def connect(self) -> bool:
         """Connect to Discord and start receiving events."""
@@ -539,6 +580,7 @@ class DiscordAdapter(BasePlatformAdapter):
                 **proxy_kwargs_for_bot(proxy_url),
             )
             adapter_self = self  # capture for closure
+            self._disconnect_requested = False
 
             # Register event handlers
             @self._client.event
@@ -554,6 +596,26 @@ class DiscordAdapter(BasePlatformAdapter):
                 adapter_self._post_connect_task = asyncio.create_task(
                     adapter_self._run_post_connect_initialization()
                 )
+
+            @self._client.event
+            async def on_disconnect():
+                if adapter_self._disconnect_requested:
+                    logger.info("[%s] Discord disconnect requested by gateway", adapter_self.name)
+                    return
+                if adapter_self.has_fatal_error:
+                    return
+                logger.warning("[%s] Discord gateway disconnected unexpectedly", adapter_self.name)
+                adapter_self._set_fatal_error(
+                    "discord_gateway_disconnected",
+                    "Discord gateway disconnected unexpectedly",
+                    retryable=True,
+                )
+                await adapter_self._notify_fatal_error()
+
+            @self._client.event
+            async def on_resumed():
+                logger.info("[%s] Discord gateway session resumed", adapter_self.name)
+                adapter_self._mark_connected()
 
             @self._client.event
             async def on_message(message: DiscordMessage):
@@ -657,19 +719,50 @@ class DiscordAdapter(BasePlatformAdapter):
             # Start the bot in background
             self._bot_task = asyncio.create_task(self._client.start(self.config.token))
 
-            # Wait for ready
-            await asyncio.wait_for(self._ready_event.wait(), timeout=30)
+            # Wait for either the ready signal or an early bot task exit.
+            ready_wait_task = asyncio.create_task(self._ready_event.wait())
+            try:
+                done, pending = await asyncio.wait_for(
+                    asyncio.wait(
+                        {ready_wait_task, self._bot_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    ),
+                    timeout=30,
+                )
+            finally:
+                for task in pending if 'pending' in locals() else ():
+                    task.cancel()
+                if ready_wait_task.done():
+                    try:
+                        await ready_wait_task
+                    except asyncio.CancelledError:
+                        pass
 
-            self._running = True
-            return True
+            if ready_wait_task in done and self._ready_event.is_set():
+                self._mark_connected()
+                return True
+
+            if self._bot_task in done:
+                try:
+                    await self._bot_task
+                except asyncio.CancelledError:
+                    pass
+                except Exception as e:
+                    logger.error("[%s] Discord bot exited before ready: %s", self.name, e, exc_info=True)
+                else:
+                    logger.error("[%s] Discord bot exited before ready", self.name)
+                await self._cleanup_failed_connect()
+                return False
+
+            raise asyncio.TimeoutError
 
         except asyncio.TimeoutError:
             logger.error("[%s] Timeout waiting for connection to Discord", self.name, exc_info=True)
-            self._release_platform_lock()
+            await self._cleanup_failed_connect()
             return False
         except Exception as e:  # pragma: no cover - defensive logging
             logger.error("[%s] Failed to connect to Discord: %s", self.name, e, exc_info=True)
-            self._release_platform_lock()
+            await self._cleanup_failed_connect()
             return False
 
     async def disconnect(self) -> None:
@@ -681,6 +774,7 @@ class DiscordAdapter(BasePlatformAdapter):
             except Exception as e:  # pragma: no cover - defensive logging
                 logger.debug("[%s] Error leaving voice channel %s: %s", self.name, guild_id, e)
 
+        self._disconnect_requested = True
         if self._client:
             try:
                 await self._client.close()
@@ -694,11 +788,13 @@ class DiscordAdapter(BasePlatformAdapter):
             except asyncio.CancelledError:
                 pass
 
+        await self._cancel_bot_task()
+
         self._running = False
         self._client = None
         self._ready_event.clear()
         self._post_connect_task = None
-
+        self._mark_disconnected()
         self._release_platform_lock()
 
         logger.info("[%s] Disconnected", self.name)
@@ -1001,6 +1097,15 @@ class DiscordAdapter(BasePlatformAdapter):
         if not self._client or not DISCORD_AVAILABLE:
             return False
         guild_id = channel.guild.id
+        self._last_voice_join_error = None
+
+        try:
+            from gateway.voice_runtime.bridge import validate_voice_runtime_bridge
+
+            validate_voice_runtime_bridge()
+        except Exception as e:
+            self._last_voice_join_error = f"voice runtime bridge preflight failed: {e}"
+            return False
 
         # Already connected in this guild?
         existing = self._voice_clients.get(guild_id)
@@ -1025,7 +1130,19 @@ class DiscordAdapter(BasePlatformAdapter):
                 self._voice_listen_loop(guild_id)
             )
         except Exception as e:
+            self._last_voice_join_error = f"voice receiver failed to start: {e}"
             logger.warning("Voice receiver failed to start: %s", e)
+            self._voice_receivers.pop(guild_id, None)
+            listen_task = self._voice_listen_tasks.pop(guild_id, None)
+            if listen_task:
+                listen_task.cancel()
+            self._voice_clients.pop(guild_id, None)
+            try:
+                if vc.is_connected():
+                    await vc.disconnect()
+            except Exception:
+                pass
+            return False
 
         return True
 
@@ -1057,42 +1174,56 @@ class DiscordAdapter(BasePlatformAdapter):
         if not vc or not vc.is_connected():
             return False
 
-        # Pause voice receiver while playing (echo prevention)
-        receiver = self._voice_receivers.get(guild_id)
-        if receiver:
-            receiver.pause()
+        playback_locks = getattr(self, "_voice_playback_locks", None)
+        if playback_locks is None:
+            playback_locks = self._voice_playback_locks = {}
+        playback_lock = playback_locks.setdefault(guild_id, asyncio.Lock())
 
-        try:
-            # Wait for current playback to finish (with timeout)
-            wait_start = time.monotonic()
-            while vc.is_playing():
-                if time.monotonic() - wait_start > self.PLAYBACK_TIMEOUT:
-                    logger.warning("Timed out waiting for previous playback to finish")
-                    vc.stop()
-                    break
-                await asyncio.sleep(0.1)
+        receiver = getattr(self, "_voice_receivers", {}).get(guild_id)
 
-            done = asyncio.Event()
-            loop = asyncio.get_running_loop()
+        async with playback_lock:
+            if receiver and hasattr(receiver, "pause"):
+                receiver.pause()
 
-            def _after(error):
-                if error:
-                    logger.error("Voice playback error: %s", error)
-                loop.call_soon_threadsafe(done.set)
-
-            source = discord.FFmpegPCMAudio(audio_path)
-            source = discord.PCMVolumeTransformer(source, volume=1.0)
-            vc.play(source, after=_after)
+            playback_error = None
             try:
-                await asyncio.wait_for(done.wait(), timeout=self.PLAYBACK_TIMEOUT)
-            except asyncio.TimeoutError:
-                logger.warning("Voice playback timed out after %ds", self.PLAYBACK_TIMEOUT)
-                vc.stop()
-            self._reset_voice_timeout(guild_id)
-            return True
-        finally:
-            if receiver:
-                receiver.resume()
+                # Wait for current playback to finish (with timeout)
+                wait_start = time.monotonic()
+                while vc.is_playing():
+                    if time.monotonic() - wait_start > self.PLAYBACK_TIMEOUT:
+                        logger.warning("Timed out waiting for previous playback to finish")
+                        vc.stop()
+                        return False
+                    await asyncio.sleep(0.1)
+
+                done = asyncio.Event()
+                loop = asyncio.get_running_loop()
+
+                def _after(error):
+                    nonlocal playback_error
+                    if error:
+                        playback_error = error
+                        logger.error("Voice playback error: %s", error)
+                    loop.call_soon_threadsafe(done.set)
+
+                source = discord.FFmpegPCMAudio(audio_path)
+                source = discord.PCMVolumeTransformer(source, volume=1.0)
+                vc.play(source, after=_after)
+                try:
+                    await asyncio.wait_for(done.wait(), timeout=self.PLAYBACK_TIMEOUT)
+                except asyncio.TimeoutError:
+                    logger.warning("Voice playback timed out after %ds", self.PLAYBACK_TIMEOUT)
+                    vc.stop()
+                    return False
+
+                if playback_error:
+                    return False
+
+                self._reset_voice_timeout(guild_id)
+                return True
+            finally:
+                if receiver and hasattr(receiver, "resume"):
+                    receiver.resume()
 
     async def get_user_voice_channel(self, guild_id: int, user_id: str):
         """Return the voice channel the user is currently in, or None."""
@@ -1245,11 +1376,31 @@ class DiscordAdapter(BasePlatformAdapter):
                 for user_id, pcm_data in completed:
                     if not self._is_allowed_user(str(user_id)):
                         continue
-                    await self._process_voice_input(guild_id, user_id, pcm_data)
+                    self._reset_voice_timeout(guild_id)
+                    self._start_voice_processing_task(guild_id, user_id, pcm_data)
         except asyncio.CancelledError:
             pass
         except Exception as e:
             logger.error("Voice listen loop error: %s", e, exc_info=True)
+
+    def _start_voice_processing_task(self, guild_id: int, user_id: int, pcm_data: bytes) -> None:
+        tasks_by_guild = getattr(self, "_voice_processing_tasks", None)
+        if tasks_by_guild is None:
+            tasks_by_guild = self._voice_processing_tasks = {}
+        guild_tasks = tasks_by_guild.setdefault(guild_id, set())
+        task = asyncio.create_task(self._process_voice_input(guild_id, user_id, pcm_data))
+        guild_tasks.add(task)
+
+        def _cleanup(done_task):
+            guild_tasks.discard(done_task)
+            try:
+                exc = done_task.exception()
+            except asyncio.CancelledError:
+                return
+            if exc:
+                logger.warning("Voice input task failed: %s", exc, exc_info=True)
+
+        task.add_done_callback(_cleanup)
 
     async def _process_voice_input(self, guild_id: int, user_id: int, pcm_data: bytes):
         """Convert PCM -> WAV -> STT -> callback."""
@@ -1261,8 +1412,8 @@ class DiscordAdapter(BasePlatformAdapter):
         try:
             await asyncio.to_thread(VoiceReceiver.pcm_to_wav, pcm_data, wav_path)
 
-            from tools.transcription_tools import transcribe_audio
-            result = await asyncio.to_thread(transcribe_audio, wav_path)
+            from gateway.voice_runtime.bridge import transcribe_voice_pipeline_audio
+            result = await asyncio.to_thread(transcribe_voice_pipeline_audio, wav_path)
 
             if not result.get("success"):
                 return

@@ -252,8 +252,12 @@ def write_runtime_status(
             platform_payload["state"] = platform_state
         if error_code is not _UNSET:
             platform_payload["error_code"] = error_code
+        elif platform_state in {"connected", "disconnected"}:
+            platform_payload.pop("error_code", None)
         if error_message is not _UNSET:
             platform_payload["error_message"] = error_message
+        elif platform_state in {"connected", "disconnected"}:
+            platform_payload.pop("error_message", None)
         platform_payload["updated_at"] = _utc_now_iso()
         payload["platforms"][platform] = platform_payload
 

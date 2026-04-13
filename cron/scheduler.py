@@ -47,7 +47,7 @@ _KNOWN_DELIVERY_PLATFORMS = frozenset({
     "wecom", "wecom_callback", "weixin", "sms", "email", "webhook", "bluebubbles",
 })
 
-from cron.jobs import get_due_jobs, mark_job_run, save_job_output, advance_next_run
+from cron.jobs import get_due_jobs, mark_job_run, save_job_output, advance_next_run, claim_oneshot_job
 
 # Sentinel: when a cron agent has nothing new to report, it can start its
 # response with this marker to suppress delivery.  Output is still saved
@@ -938,10 +938,13 @@ def tick(verbose: bool = True, adapters=None, loop=None) -> int:
         executed = 0
         for job in due_jobs:
             try:
+                # Claim one-shot jobs before execution so a self-restart cannot
+                # re-fire the same overdue one-shot forever on every startup.
+                claim_oneshot_job(job["id"])
+
                 # For recurring jobs (cron/interval), advance next_run_at to the
                 # next future occurrence BEFORE execution.  This way, if the
                 # process crashes mid-run, the job won't re-fire on restart.
-                # One-shot jobs are left alone so they can retry on restart.
                 advance_next_run(job["id"])
 
                 success, output, final_response, error = run_job(job)

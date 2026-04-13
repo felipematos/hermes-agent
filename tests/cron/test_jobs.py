@@ -21,6 +21,7 @@ from cron.jobs import (
     remove_job,
     mark_job_run,
     advance_next_run,
+    claim_oneshot_job,
     get_due_jobs,
     save_job_output,
 )
@@ -452,6 +453,24 @@ class TestAdvanceNextRun:
         # Now the job should NOT be due (simulates restart after crash)
         due_after = get_due_jobs()
         assert len(due_after) == 0, "Job should not be due after advance_next_run"
+
+
+class TestClaimOneShotJob:
+    def test_claim_marks_oneshot_running(self, tmp_cron_dir):
+        job = create_job(prompt="Run once", schedule="30m")
+
+        assert claim_oneshot_job(job["id"]) is True
+        updated = get_job(job["id"])
+        assert updated["state"] == "running"
+
+    def test_claimed_oneshot_is_not_due(self, tmp_cron_dir):
+        job = create_job(prompt="Run once", schedule="30m")
+        jobs = load_jobs()
+        jobs[0]["next_run_at"] = (datetime.now() - timedelta(minutes=1)).isoformat()
+        save_jobs(jobs)
+
+        assert claim_oneshot_job(job["id"]) is True
+        assert get_due_jobs() == []
 
 
 class TestGetDueJobs:

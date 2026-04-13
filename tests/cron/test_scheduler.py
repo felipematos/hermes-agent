@@ -7,7 +7,17 @@ from unittest.mock import AsyncMock, patch, MagicMock
 
 import pytest
 
+import cron.scheduler as scheduler
 from cron.scheduler import _resolve_origin, _resolve_delivery_target, _deliver_result, _send_media_via_adapter, run_job, SILENT_MARKER, _build_job_prompt
+
+
+@pytest.fixture(autouse=True)
+def isolate_tick_lock(tmp_path, monkeypatch):
+    """Keep tick() tests isolated from the live gateway scheduler lock."""
+    lock_dir = tmp_path / "cron"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(scheduler, "_LOCK_DIR", lock_dir)
+    monkeypatch.setattr(scheduler, "_LOCK_FILE", lock_dir / ".tick.lock")
 
 
 class TestResolveOrigin:
@@ -1127,11 +1137,15 @@ class TestBuildJobPromptMissingSkill:
 
 
 class TestTickAdvanceBeforeRun:
-    """Verify that tick() calls advance_next_run before run_job for crash safety."""
+    """Verify that tick() claims one-shot jobs and calls advance_next_run before run_job for crash safety."""
 
     def test_advance_called_before_run_job(self, tmp_path):
         """advance_next_run must be called before run_job to prevent crash-loop re-fires."""
         call_order = []
+
+        def fake_claim(job_id):
+            call_order.append(("claim", job_id))
+            return True
 
         def fake_advance(job_id):
             call_order.append(("advance", job_id))
@@ -1150,6 +1164,7 @@ class TestTickAdvanceBeforeRun:
         }
 
         with patch("cron.scheduler.get_due_jobs", return_value=[fake_job]), \
+             patch("cron.scheduler.claim_oneshot_job", side_effect=fake_claim) as claim_mock, \
              patch("cron.scheduler.advance_next_run", side_effect=fake_advance) as adv_mock, \
              patch("cron.scheduler.run_job", side_effect=fake_run_job), \
              patch("cron.scheduler.save_job_output", return_value=tmp_path / "out.md"), \
@@ -1159,9 +1174,10 @@ class TestTickAdvanceBeforeRun:
             executed = tick(verbose=False)
 
         assert executed == 1
+        claim_mock.assert_called_once_with("test-advance")
         adv_mock.assert_called_once_with("test-advance")
-        # advance must happen before run
-        assert call_order == [("advance", "test-advance"), ("run", "test-advance")]
+        # one-shot claim must happen before advance, and advance before run
+        assert call_order == [("claim", "test-advance"), ("advance", "test-advance"), ("run", "test-advance")]
 
 
 class TestSendMediaViaAdapter:

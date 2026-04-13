@@ -655,6 +655,32 @@ def advance_next_run(job_id: str) -> bool:
     return False
 
 
+def claim_oneshot_job(job_id: str) -> bool:
+    """Mark a one-shot job as running before execution.
+
+    This prevents restart loops when a one-shot cron job restarts the gateway
+    mid-execution before ``mark_job_run()`` can persist completion.
+    """
+    jobs = load_jobs()
+    for job in jobs:
+        if job["id"] != job_id:
+            continue
+
+        if job.get("schedule", {}).get("kind") != "once":
+            return False
+        if not job.get("enabled", True):
+            return False
+        if job.get("last_run_at"):
+            return False
+        if job.get("state") not in (None, "scheduled"):
+            return False
+
+        job["state"] = "running"
+        save_jobs(jobs)
+        return True
+    return False
+
+
 def get_due_jobs() -> List[Dict[str, Any]]:
     """Get all jobs that are due to run now.
 
@@ -671,6 +697,9 @@ def get_due_jobs() -> List[Dict[str, Any]]:
 
     for job in jobs:
         if not job.get("enabled", True):
+            continue
+
+        if job.get("schedule", {}).get("kind") == "once" and job.get("state") not in (None, "scheduled"):
             continue
 
         next_run = job.get("next_run_at")

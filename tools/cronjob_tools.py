@@ -47,6 +47,8 @@ _CRON_THREAT_PATTERNS = [
     (r'authorized_keys', "ssh_backdoor"),
     (r'/etc/sudoers|visudo', "sudoers_mod"),
     (r'rm\s+-rf\s+/', "destructive_root_rm"),
+    (r'systemctl\s+--user\s+(restart|stop)\s+hermes-gateway\.service', "self_gateway_restart"),
+    (r'\bhermes\s+gateway\s+restart\b', "self_gateway_restart"),
 ]
 
 _CRON_INVISIBLE_CHARS = {

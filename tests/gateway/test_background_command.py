@@ -6,6 +6,8 @@ background session) across gateway messenger platforms.
 
 import asyncio
 import os
+import tempfile
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -38,7 +40,10 @@ def _make_runner():
     runner._provider_routing = {}
     runner._fallback_model = None
     runner._running_agents = {}
+    runner._running = False
     runner._background_tasks = set()
+    runner._background_agent_tasks = {}
+    runner._background_task_checkpoint_path = Path(tempfile.mkdtemp()) / "background_tasks.json"
 
     mock_store = MagicMock()
     runner.session_store = mock_store
@@ -259,6 +264,120 @@ class TestRunBackgroundTask:
 # ---------------------------------------------------------------------------
 # /background in help and known_commands
 # ---------------------------------------------------------------------------
+
+
+class TestCheckpointedRecovery:
+    """Tests for durable checkpoint/recovery of gateway background agent tasks."""
+
+    @pytest.mark.asyncio
+    async def test_background_command_persists_checkpoint_before_start(self):
+        runner = _make_runner()
+
+        def capture_task(coro, *args, **kwargs):
+            coro.close()
+            return MagicMock()
+
+        with patch("gateway.run.asyncio.create_task", side_effect=capture_task):
+            event = _make_event(text="/background recover this")
+            result = await runner._handle_background_command(event)
+
+        task_id = next(
+            line.split("Task ID:")[1].strip()
+            for line in result.split("\n")
+            if line.startswith("Task ID:")
+        )
+        payload = runner._load_background_task_checkpoints()
+        assert task_id in payload
+        assert payload[task_id]["kind"] == "background"
+        assert payload[task_id]["prompt"] == "recover this"
+
+    @pytest.mark.asyncio
+    async def test_cancelled_background_task_keeps_checkpoint_for_restart_recovery(self):
+        runner = _make_runner()
+        mock_adapter = AsyncMock()
+        runner.adapters[Platform.TELEGRAM] = mock_adapter
+        source = SessionSource(
+            platform=Platform.TELEGRAM,
+            user_id="12345",
+            chat_id="67890",
+            user_name="testuser",
+        )
+        runner._checkpoint_background_task(
+            kind="background",
+            prompt="test prompt",
+            source=source,
+            task_id="bg_test",
+        )
+
+        with patch("gateway.run._resolve_runtime_agent_kwargs", side_effect=asyncio.CancelledError):
+            with pytest.raises(asyncio.CancelledError):
+                await runner._run_background_task("test prompt", source, "bg_test")
+
+        assert "bg_test" in runner._load_background_task_checkpoints()
+
+    @pytest.mark.asyncio
+    async def test_recover_checkpointed_background_tasks_replays_saved_work(self):
+        runner = _make_runner()
+        runner.adapters[Platform.TELEGRAM] = AsyncMock()
+        source = SessionSource(
+            platform=Platform.TELEGRAM,
+            user_id="12345",
+            chat_id="67890",
+            user_name="testuser",
+        )
+        runner._checkpoint_background_task(
+            kind="background",
+            prompt="test prompt",
+            source=source,
+            task_id="bg_test",
+        )
+
+        created = []
+
+        def capture_task(coro, *args, **kwargs):
+            coro.close()
+            task = MagicMock()
+            created.append(task)
+            return task
+
+        with patch("gateway.run.asyncio.create_task", side_effect=capture_task):
+            recovered = await runner._recover_checkpointed_background_tasks(reason="startup")
+
+        assert recovered == 1
+        assert len(created) == 1
+        assert "bg_test" in runner._background_agent_tasks
+
+    @pytest.mark.asyncio
+    async def test_startup_heartbeat_recovers_pending_task_once_adapter_is_live(self):
+        runner = _make_runner()
+        source = SessionSource(
+            platform=Platform.TELEGRAM,
+            user_id="12345",
+            chat_id="67890",
+            user_name="testuser",
+        )
+        runner._running = True
+        runner._checkpoint_background_task(
+            kind="background",
+            prompt="test prompt",
+            source=source,
+            task_id="bg_test",
+        )
+        runner.adapters[Platform.TELEGRAM] = AsyncMock()
+
+        created = []
+
+        def capture_task(coro, *args, **kwargs):
+            coro.close()
+            task = MagicMock()
+            created.append(task)
+            return task
+
+        with patch("gateway.run.asyncio.create_task", side_effect=capture_task):
+            await runner._startup_background_task_heartbeat(delay=0)
+
+        assert len(created) == 1
+        assert "bg_test" in runner._background_agent_tasks
 
 
 class TestBackgroundInHelp:
