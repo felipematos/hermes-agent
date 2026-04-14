@@ -8138,7 +8138,6 @@ class GatewayRunner:
             pr = self._provider_routing
             reasoning_config = self._load_reasoning_config()
             self._reasoning_config = reasoning_config
-            self._service_tier = self._load_service_tier()
 
             # Set up stream consumer for token streaming or interim commentary.
             _stream_consumer = None
