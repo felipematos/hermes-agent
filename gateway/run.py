@@ -659,6 +659,7 @@ class GatewayRunner:
 
     _VOICE_MODE_PATH = _hermes_home / "gateway_voice_mode.json"
     _BACKGROUND_TASK_RECOVERY_DELAY_SECONDS = 30
+    _FOREGROUND_TURN_RECOVERY_DELAY_SECONDS = 90
 
     @staticmethod
     def _serialize_message_event(event: MessageEvent) -> Dict[str, Any]:
@@ -920,6 +921,16 @@ class GatewayRunner:
         if recovered:
             logger.info("Recovered %d foreground turn(s) during %s", recovered, reason)
         return recovered
+
+    async def _startup_foreground_turn_recovery(self, delay: int | None = None) -> None:
+        delay = self._FOREGROUND_TURN_RECOVERY_DELAY_SECONDS if delay is None else delay
+        await asyncio.sleep(max(delay, 0))
+        if not self._running:
+            return
+        try:
+            await self._recover_checkpointed_foreground_turns(reason="startup-delayed")
+        except Exception as exc:
+            logger.warning("Startup foreground recovery failed: %s", exc)
 
     def _checkpoint_background_task(
         self,
@@ -2067,8 +2078,10 @@ class GatewayRunner:
         except Exception as e:
             logger.error("Recovered watcher setup error: %s", e)
 
-        # Recover persisted gateway foreground/background work after adapters are live.
-        await self._recover_checkpointed_foreground_turns(reason="startup")
+        # Recover persisted gateway work after the event loop has had time to
+        # stabilize. Replaying full foreground turns immediately after Discord
+        # connects can starve the shared loop during the first heartbeat window.
+        asyncio.create_task(self._startup_foreground_turn_recovery())
         await self._recover_checkpointed_background_tasks(reason="startup")
         asyncio.create_task(self._startup_background_task_heartbeat())
 
@@ -5805,8 +5818,6 @@ class GatewayRunner:
         self, prompt: str, source: "SessionSource", task_id: str
     ) -> None:
         """Execute a background agent task and deliver the result to the chat."""
-        from run_agent import AIAgent
-
         adapter = self.adapters.get(source.platform)
         if not adapter:
             logger.warning("No adapter for platform %s in background task %s", source.platform, task_id)
@@ -5841,6 +5852,8 @@ class GatewayRunner:
             turn_route = self._resolve_turn_agent_config(prompt, model, runtime_kwargs)
 
             def run_sync():
+                from run_agent import AIAgent
+
                 agent = AIAgent(
                     model=turn_route["model"],
                     **turn_route["runtime"],
@@ -5986,8 +5999,6 @@ class GatewayRunner:
         self, question: str, source, session_key: str, task_id: str,
     ) -> None:
         """Execute an ephemeral /btw side question and deliver the answer."""
-        from run_agent import AIAgent
-
         adapter = self.adapters.get(source.platform)
         if not adapter:
             logger.warning("No adapter for platform %s in /btw task %s", source.platform, task_id)
@@ -6031,6 +6042,8 @@ class GatewayRunner:
             )
 
             def run_sync():
+                from run_agent import AIAgent
+
                 agent = AIAgent(
                     model=turn_route["model"],
                     **turn_route["runtime"],
@@ -7770,7 +7783,6 @@ class GatewayRunner:
         This is run in a thread pool to not block the event loop.
         Supports interruption via new messages.
         """
-        from run_agent import AIAgent
         import queue
         
         user_config = _load_gateway_config()
@@ -8070,6 +8082,8 @@ class GatewayRunner:
                 logger.debug("status_callback error (%s): %s", event_type, _e)
 
         def run_sync():
+            from run_agent import AIAgent
+
             # The conditional re-assignment of `message` further below
             # (prepending model-switch notes) makes Python treat it as a
             # local variable in the entire function.  `nonlocal` lets us
@@ -8124,7 +8138,8 @@ class GatewayRunner:
             pr = self._provider_routing
             reasoning_config = self._load_reasoning_config()
             self._reasoning_config = reasoning_config
-            self._service_tier = self._load_service_tier()
+            self._service_tier = None
+
             # Set up stream consumer for token streaming or interim commentary.
             _stream_consumer = None
             _stream_delta_cb = None
@@ -8232,6 +8247,8 @@ class GatewayRunner:
                     ephemeral_system_prompt=combined_ephemeral or None,
                     prefill_messages=self._prefill_messages or None,
                     reasoning_config=reasoning_config,
+                    service_tier=self._service_tier,
+                    request_overrides=turn_route.get("request_overrides"),
                     providers_allowed=pr.get("only"),
                     providers_ignored=pr.get("ignore"),
                     providers_order=pr.get("order"),
@@ -8257,6 +8274,8 @@ class GatewayRunner:
             agent.interim_assistant_callback = _interim_assistant_cb if _want_interim_messages else None
             agent.status_callback = _status_callback_sync
             agent.reasoning_config = reasoning_config
+            agent.service_tier = self._service_tier
+            agent.request_overrides = turn_route.get("request_overrides")
 
             # Background review delivery — send "💾 Memory updated" etc. to user
             def _bg_review_send(message: str) -> None:
