@@ -506,6 +506,36 @@ class DiscordAdapter(BasePlatformAdapter):
         self._ready_event.clear()
         self._release_token_lock()
 
+    def _handle_bot_task_completion(self, task: asyncio.Task) -> None:
+        if task is not self._bot_task:
+            return
+        if self._disconnect_requested or not self._ready_event.is_set() or self.has_fatal_error:
+            return
+
+        try:
+            exc = task.exception()
+        except asyncio.CancelledError:
+            return
+
+        if exc is None:
+            message = "Discord gateway task exited unexpectedly"
+            logger.warning("[%s] %s", self.name, message)
+        else:
+            message = f"Discord gateway task exited unexpectedly: {exc}"
+            logger.warning("[%s] %s", self.name, message)
+
+        self._mark_disconnected()
+        self._set_fatal_error(
+            "discord_gateway_task_exited",
+            message,
+            retryable=True,
+        )
+
+        try:
+            task.get_loop().create_task(self._notify_fatal_error())
+        except RuntimeError:
+            logger.debug("[%s] Event loop unavailable while reporting Discord task exit", self.name)
+
     async def connect(self) -> bool:
         """Connect to Discord and start receiving events."""
         if not DISCORD_AVAILABLE:
@@ -602,15 +632,11 @@ class DiscordAdapter(BasePlatformAdapter):
                 if adapter_self._disconnect_requested:
                     logger.info("[%s] Discord disconnect requested by gateway", adapter_self.name)
                     return
-                if adapter_self.has_fatal_error:
-                    return
-                logger.warning("[%s] Discord gateway disconnected unexpectedly", adapter_self.name)
-                adapter_self._set_fatal_error(
-                    "discord_gateway_disconnected",
-                    "Discord gateway disconnected unexpectedly",
-                    retryable=True,
+                logger.warning(
+                    "[%s] Discord gateway disconnected; allowing discord.py to handle reconnect",
+                    adapter_self.name,
                 )
-                await adapter_self._notify_fatal_error()
+                adapter_self._mark_disconnected()
 
             @self._client.event
             async def on_resumed():
@@ -718,6 +744,7 @@ class DiscordAdapter(BasePlatformAdapter):
 
             # Start the bot in background
             self._bot_task = asyncio.create_task(self._client.start(self.config.token))
+            self._bot_task.add_done_callback(self._handle_bot_task_completion)
 
             # Wait for either the ready signal or an early bot task exit.
             ready_wait_task = asyncio.create_task(self._ready_event.wait())
@@ -731,6 +758,8 @@ class DiscordAdapter(BasePlatformAdapter):
                 )
             finally:
                 for task in pending if 'pending' in locals() else ():
+                    if task is self._bot_task:
+                        continue
                     task.cancel()
                 if ready_wait_task.done():
                     try:

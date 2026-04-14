@@ -233,9 +233,19 @@ async def test_connect_fails_immediately_when_bot_task_exits_before_ready():
 
 
 @pytest.mark.asyncio
-async def test_unexpected_disconnect_notifies_retryable_fatal_error():
+async def test_unexpected_disconnect_does_not_short_circuit_library_reconnect():
+    class BlockingBot(FakeBot):
+        def __init__(self, *, intents, proxy=None):
+            super().__init__(intents=intents, proxy=proxy)
+            self.allow_exit = asyncio.Event()
+
+        async def start(self, token):
+            if "on_ready" in self._events:
+                await self._events["on_ready"]()
+            await self.allow_exit.wait()
+
     adapter = DiscordAdapter(PlatformConfig(enabled=True, token="test-token"))
-    fake_bot = FakeBot(intents=SimpleNamespace(), proxy=None)
+    fake_bot = BlockingBot(intents=SimpleNamespace(), proxy=None)
     fatal_handler = AsyncMock()
     adapter.set_fatal_error_handler(fatal_handler)
 
@@ -252,18 +262,73 @@ async def test_unexpected_disconnect_notifies_retryable_fatal_error():
         result = await adapter.connect()
 
     assert result is True
+    assert adapter._bot_task is not None
+    assert adapter._bot_task.cancelled() is False
     await fake_bot._events["on_disconnect"]()
 
+    assert adapter.has_fatal_error is False
+    fatal_handler.assert_not_awaited()
+
+    fake_bot.allow_exit.set()
+    await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_bot_task_exit_after_ready_notifies_retryable_fatal_error():
+    class BlockingBot(FakeBot):
+        def __init__(self, *, intents, proxy=None):
+            super().__init__(intents=intents, proxy=proxy)
+            self.allow_exit = asyncio.Event()
+
+        async def start(self, token):
+            if "on_ready" in self._events:
+                await self._events["on_ready"]()
+            await self.allow_exit.wait()
+            raise RuntimeError("gateway heartbeat timeout")
+
+    adapter = DiscordAdapter(PlatformConfig(enabled=True, token="test-token"))
+    fake_bot = BlockingBot(intents=SimpleNamespace(), proxy=None)
+    fatal_handler = AsyncMock()
+    adapter.set_fatal_error_handler(fatal_handler)
+
+    async def ready_wait_for(awaitable, timeout):
+        adapter._ready_event.set()
+        return await awaitable
+
+    with patch("gateway.status.acquire_scoped_lock", return_value=(True, {})), \
+         patch("gateway.status.release_scoped_lock"), \
+         patch("gateway.platforms.discord.commands.Bot", return_value=fake_bot), \
+         patch.object(adapter, "_register_slash_commands"), \
+         patch.object(adapter, "_resolve_allowed_usernames", AsyncMock()), \
+         patch("gateway.platforms.discord.asyncio.wait_for", side_effect=ready_wait_for):
+        result = await adapter.connect()
+
+    assert result is True
+
+    fake_bot.allow_exit.set()
+    await asyncio.sleep(0.05)
+    assert adapter._bot_task.done() is True
+
     assert adapter.has_fatal_error is True
-    assert adapter.fatal_error_code == "discord_gateway_disconnected"
+    assert adapter.fatal_error_code == "discord_gateway_task_exited"
     assert adapter.fatal_error_retryable is True
     fatal_handler.assert_awaited_once_with(adapter)
 
 
 @pytest.mark.asyncio
 async def test_requested_disconnect_does_not_notify_fatal_error():
+    class BlockingBot(FakeBot):
+        def __init__(self, *, intents, proxy=None):
+            super().__init__(intents=intents, proxy=proxy)
+            self.allow_exit = asyncio.Event()
+
+        async def start(self, token):
+            if "on_ready" in self._events:
+                await self._events["on_ready"]()
+            await self.allow_exit.wait()
+
     adapter = DiscordAdapter(PlatformConfig(enabled=True, token="test-token"))
-    fake_bot = FakeBot(intents=SimpleNamespace(), proxy=None)
+    fake_bot = BlockingBot(intents=SimpleNamespace(), proxy=None)
     fatal_handler = AsyncMock()
     adapter.set_fatal_error_handler(fatal_handler)
 
@@ -285,6 +350,9 @@ async def test_requested_disconnect_does_not_notify_fatal_error():
 
     assert adapter.has_fatal_error is False
     fatal_handler.assert_not_awaited()
+
+    fake_bot.allow_exit.set()
+    await adapter.disconnect()
 
 
 @pytest.mark.asyncio

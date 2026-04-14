@@ -49,6 +49,34 @@ def _make_runner():
 
 class TestForegroundTurnRecovery:
     @pytest.mark.asyncio
+    async def test_startup_foreground_recovery_replays_pending_turns_after_delay(self):
+        runner = _make_runner()
+        runner.adapters[Platform.TELEGRAM] = AsyncMock()
+        runner._running = True
+        event = _make_event(text="resume this turn")
+        session_key = build_session_key(event.source)
+        runner._checkpoint_foreground_turn(
+            session_key=session_key,
+            session_id="session-1",
+            event=event,
+            prepared_message="resume this turn",
+        )
+
+        created = []
+
+        def capture_task(coro, *args, **kwargs):
+            coro.close()
+            task = MagicMock()
+            created.append(task)
+            return task
+
+        with patch("gateway.run.asyncio.create_task", side_effect=capture_task):
+            await runner._startup_foreground_turn_recovery(delay=0)
+
+        assert len(created) == 1
+        assert session_key in runner._load_foreground_turn_checkpoints()
+
+    @pytest.mark.asyncio
     async def test_recover_checkpointed_foreground_turn_replays_saved_event(self):
         runner = _make_runner()
         runner.adapters[Platform.TELEGRAM] = AsyncMock()
